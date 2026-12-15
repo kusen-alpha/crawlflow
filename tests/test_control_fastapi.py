@@ -5,7 +5,7 @@ import sys
 from typing import Any
 
 import pytest
-from helpers import chain, make_snapshot
+from helpers import chain
 
 from crawlflow import App, ControlPlane, Flow, InMemoryStateStore, stage
 
@@ -116,19 +116,10 @@ def app_client() -> Any:
 
 def test_missing_run_endpoints_answer_404(client: Any) -> None:
     assert client.get("/runs/missing/stages").status_code == 404
-    assert client.get("/runs/missing/children").status_code == 404
     assert client.get("/runs/missing/events").status_code == 404
     assert client.post("/runs/missing/resume").status_code == 404
     assert client.get("/runs/r1/events", params={"limit": 0}).status_code == 400
 
-
-def test_children_endpoint_lists_direct_children(client: Any, store: Any) -> None:
-    store.create_run(snapshot=make_snapshot(run_id="kid", parent_run_id="r1"))
-
-    response = client.get("/runs/r1/children")
-
-    assert response.status_code == 200
-    assert [item["run_id"] for item in response.json()] == ["kid"]
 
 
 def test_resume_endpoint_rejects_a_failed_run(client: Any) -> None:
@@ -200,3 +191,64 @@ def test_app_router_start_requires_an_open_app() -> None:
 
     assert response.status_code == 409
     assert "not open" in response.json()["detail"]
+
+
+def test_app_router_serves_builtin_console(app_client: Any) -> None:
+    client, _ = app_client
+
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "crawlflow 控制台" in response.text
+    assert 'const API_PREFIX = "/runs";' in response.text
+
+    # A run whose id is "ui" still resolves under the /runs prefix.
+    assert client.post("/runs", json={"flow": "quick", "run_id": "ui"}).status_code == 202
+    detail = client.get("/runs/ui")
+    assert detail.status_code == 200
+    assert detail.json()["run_id"] == "ui"
+
+
+def test_app_router_console_prefix_and_disable(app_client: Any) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from crawlflow.control.fastapi import build_app_router
+
+    _, app_obj = app_client
+    api = FastAPI()
+    api.include_router(
+        build_app_router(app=app_obj, prefix="/jobs", ui_prefix="/console")
+    )
+    client = TestClient(api)
+    page = client.get("/console")
+    assert page.status_code == 200
+    assert 'const API_PREFIX = "/jobs";' in page.text
+    assert client.get("/ui").status_code == 404
+
+    disabled = FastAPI()
+    disabled.include_router(build_app_router(app=app_obj, prefix="/runs", ui_prefix=None))
+    assert TestClient(disabled).get("/ui").status_code == 404
+
+
+def test_build_ui_router_serves_page_and_requires_fastapi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from crawlflow.control.fastapi import build_router, build_ui_router
+
+    api = FastAPI()
+    api.include_router(build_router(control=ControlPlane(store=InMemoryStateStore())))
+    api.include_router(build_ui_router(api_prefix="/runs"))
+    response = TestClient(api).get("/ui")
+    assert response.status_code == 200
+    assert "crawlflow 控制台" in response.text
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    with pytest.raises(RuntimeError, match="requires the 'fastapi' extra"):
+        build_ui_router()

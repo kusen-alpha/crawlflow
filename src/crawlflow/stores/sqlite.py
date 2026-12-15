@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from ..errors import (
@@ -28,10 +28,13 @@ from ..state import (
     RunSnapshot,
     RunStatus,
     RunSummary,
+    SignalRecord,
     StageSnapshot,
     event_from_dict,
     job_to_dict,
     stage_from_dict,
+    waits_from_list,
+    waits_to_list,
 )
 
 _SCHEMA = """
@@ -44,13 +47,14 @@ CREATE TABLE IF NOT EXISTS runs (
     updated_at REAL NOT NULL,
     state TEXT NOT NULL,
     error TEXT,
-    parent_run_id TEXT
+    labels TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 0,
+    waits TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS run_stages (
     run_id TEXT NOT NULL,
     name TEXT NOT NULL,
     status TEXT NOT NULL,
-    attempts INTEGER NOT NULL,
     visits INTEGER NOT NULL,
     started_at REAL,
     finished_at REAL,
@@ -78,33 +82,54 @@ CREATE TABLE IF NOT EXISTS commands (
     claimed_by TEXT,
     done_at REAL,
     result TEXT,
-    kind TEXT NOT NULL DEFAULT 'start'
+    kind TEXT NOT NULL DEFAULT 'start',
+    due_at REAL NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS run_leases (
     run_id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_signals (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    acked_at REAL
+);
 CREATE INDEX IF NOT EXISTS idx_commands_status ON commands (status, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status, updated_at);
-CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs (parent_run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_signals_run ON run_signals (run_id, name, status, created_at);
 """
 
 _COMMAND_COLUMNS = (
-    "id, run_id, stage, status, created_at, claimed_at, claimed_by, done_at, result, kind"
+    "id, run_id, stage, status, created_at, claimed_at, claimed_by, done_at, result, kind, "
+    "due_at, priority"
+)
+_COMMAND_COLUMNS_QUALIFIED = (
+    "c.id, c.run_id, c.stage, c.status, c.created_at, c.claimed_at, c.claimed_by, "
+    "c.done_at, c.result, c.kind, c.due_at, c.priority"
 )
 _COMMAND_COLUMN_COUNT = len(_COMMAND_COLUMNS.split(","))
 
 _STAGE_COLUMNS = (
-    "name, status, attempts, visits, started_at, finished_at, error, jobs, partial_state"
+    "name, status, visits, started_at, finished_at, error, jobs, partial_state"
 )
 _STAGE_PLACEHOLDERS = ", ".join("?" for _ in range(len(_STAGE_COLUMNS.split(","))))
+
+_RUN_COLUMNS = (
+    "run_id, flow_name, status, version, created_at, updated_at, error, "
+    "labels, priority, waits"
+)
 
 
 class SQLiteStateStore:
     """Single-file store that is safe to share between processes on one host.
 
-    The schema is created fresh; there is no migration path from 0.2 databases.
+    The schema is created fresh; there is no migration path from older databases.
     """
 
     def __init__(
@@ -143,7 +168,7 @@ class SQLiteStateStore:
     def check_state(self, *, state: dict[str, Any]) -> None:
         self._dumps_state(state)
 
-    def _dumps_state(self, state: dict[str, Any]) -> str:
+    def _dumps_state(self, state: Any) -> str:
         try:
             return self._codec.dumps(state)
         except (TypeError, ValueError) as error:
@@ -178,7 +203,8 @@ class SQLiteStateStore:
             try:
                 connection.execute(
                     "INSERT INTO runs (run_id, flow_name, status, version, created_at, "
-                    "updated_at, state, error, parent_run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "updated_at, state, error, labels, priority, waits) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         snapshot.run_id,
                         snapshot.flow_name,
@@ -188,7 +214,9 @@ class SQLiteStateStore:
                         snapshot.updated_at,
                         state_json,
                         snapshot.error,
-                        snapshot.parent_run_id,
+                        json.dumps(snapshot.labels, ensure_ascii=False),
+                        snapshot.priority,
+                        json.dumps(waits_to_list(snapshot.waits), ensure_ascii=False),
                     ),
                 )
             except sqlite3.IntegrityError as error:
@@ -210,7 +238,8 @@ class SQLiteStateStore:
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT run_id, flow_name, status, version, created_at, updated_at, "
-                f"{state_column}, error, parent_run_id FROM runs WHERE run_id = ?",
+                f"{state_column}, error, labels, priority, waits "
+                "FROM runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
             if row is None:
@@ -224,15 +253,14 @@ class SQLiteStateStore:
                 {
                     "name": stage_row[0],
                     "status": stage_row[1],
-                    "attempts": stage_row[2],
-                    "visits": stage_row[3],
-                    "started_at": stage_row[4],
-                    "finished_at": stage_row[5],
-                    "error": stage_row[6],
-                    "jobs": json.loads(stage_row[7]),
+                    "visits": stage_row[2],
+                    "started_at": stage_row[3],
+                    "finished_at": stage_row[4],
+                    "error": stage_row[5],
+                    "jobs": json.loads(stage_row[6]),
                     "partial_state": (
-                        self._codec.loads(stage_row[8])
-                        if stage_row[8] is not None
+                        self._codec.loads(stage_row[7])
+                        if stage_row[7] is not None
                         else None
                     ),
                 }
@@ -249,7 +277,9 @@ class SQLiteStateStore:
             stages=stages,
             state=self._codec.loads(row[6]) if include_state else {},
             error=row[7],
-            parent_run_id=row[8],
+            labels=json.loads(row[8]) if row[8] else {},
+            priority=row[9],
+            waits=waits_from_list(json.loads(row[10])) if row[10] else [],
         )
 
     def run_status(self, *, run_id: str) -> RunStatus | None:
@@ -260,8 +290,7 @@ class SQLiteStateStore:
         return RunStatus(row[0]) if row is not None else None
 
     def save_snapshot(self, *, snapshot: RunSnapshot, expected_version: int) -> int:
-        """Write only what changed: the runs row keeps its state blob when untouched,
-        and stage rows are upserted only when their content differs."""
+        """Write only what changed, keeping the CAS version guard intact."""
         state_json = self._dumps_state(snapshot.state)
         with self._lock, self._transaction() as connection:
             row = connection.execute(
@@ -274,12 +303,23 @@ class SQLiteStateStore:
                     f"run {snapshot.run_id!r} was modified concurrently "
                     f"(expected version {expected_version}, found {row[0]})"
                 )
-            columns = ["status = ?", "version = ?", "updated_at = ?", "error = ?"]
+            columns = [
+                "status = ?",
+                "version = ?",
+                "updated_at = ?",
+                "error = ?",
+                "labels = ?",
+                "priority = ?",
+                "waits = ?",
+            ]
             params: list[Any] = [
                 snapshot.status.value,
                 expected_version + 1,
                 snapshot.updated_at,
                 snapshot.error,
+                json.dumps(snapshot.labels, ensure_ascii=False),
+                snapshot.priority,
+                json.dumps(waits_to_list(snapshot.waits), ensure_ascii=False),
             ]
             if row[1] != state_json:
                 columns.append("state = ?")
@@ -305,8 +345,8 @@ class SQLiteStateStore:
                     f"INSERT INTO run_stages (run_id, {_STAGE_COLUMNS}) "
                     f"VALUES (?, {_STAGE_PLACEHOLDERS}) "
                     "ON CONFLICT(run_id, name) DO UPDATE SET "
-                    "status = excluded.status, attempts = excluded.attempts, "
-                    "visits = excluded.visits, started_at = excluded.started_at, "
+                    "status = excluded.status, visits = excluded.visits, "
+                    "started_at = excluded.started_at, "
                     "finished_at = excluded.finished_at, error = excluded.error, "
                     "jobs = excluded.jobs, partial_state = excluded.partial_state",
                     changed,
@@ -383,29 +423,33 @@ class SQLiteStateStore:
             for row in rows
         ]
 
-    def runs(self, *, status: RunStatus | None = None, limit: int = 50) -> list[RunSummary]:
+    def runs(
+        self,
+        *,
+        status: RunStatus | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int = 50,
+    ) -> list[RunSummary]:
         query = (
-            "SELECT run_id, flow_name, status, created_at, updated_at, error, parent_run_id "
-            "FROM runs"
+            "SELECT run_id, flow_name, status, created_at, updated_at, error, "
+            "labels, priority FROM runs"
         )
         params: list[Any] = []
         if status is not None:
             query += " WHERE status = ?"
             params.append(status.value)
-        query += " ORDER BY updated_at DESC LIMIT ?"
-        params.append(limit)
+        query += " ORDER BY updated_at DESC"
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
-        return [_summary_from_row(row) for row in rows]
-
-    def children(self, *, run_id: str) -> list[RunSummary]:
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT run_id, flow_name, status, created_at, updated_at, error, "
-                "parent_run_id FROM runs WHERE parent_run_id = ? ORDER BY created_at",
-                (run_id,),
-            ).fetchall()
-        return [_summary_from_row(row) for row in rows]
+        results: list[RunSummary] = []
+        for row in rows:
+            summary = _summary_from_row(row)
+            if labels and any(summary.labels.get(k) != v for k, v in labels.items()):
+                continue
+            results.append(summary)
+            if len(results) >= limit:
+                break
+        return results
 
     def enqueue_command(
         self,
@@ -413,6 +457,8 @@ class SQLiteStateStore:
         run_id: str,
         stage: str | None = None,
         kind: CommandKind = CommandKind.START,
+        due_at: float | None = None,
+        priority: int = 0,
     ) -> Command:
         with self._lock, self._transaction() as connection:
             run_exists = connection.execute(
@@ -423,19 +469,22 @@ class SQLiteStateStore:
             existing = connection.execute(
                 "SELECT " + _COMMAND_COLUMNS + " FROM commands "
                 "WHERE run_id = ? AND stage IS ? AND kind = ? "
-                "AND status IN ('pending', 'claimed') "
+                "AND status = 'pending' "
                 "ORDER BY created_at LIMIT 1",
                 (run_id, stage, kind.value),
             ).fetchone()
             if existing is not None:
                 return _command_from_row(existing)
+            created = self._clock()
             command = Command(
                 id=uuid.uuid4().hex,
                 run_id=run_id,
                 stage=stage,
                 status=CommandStatus.PENDING,
-                created_at=self._clock(),
+                created_at=created,
                 kind=kind,
+                due_at=created if due_at is None else due_at,
+                priority=priority,
             )
             placeholders = ", ".join("?" for _ in range(_COMMAND_COLUMN_COUNT))
             connection.execute(
@@ -451,11 +500,14 @@ class SQLiteStateStore:
                     command.done_at,
                     command.result,
                     command.kind.value,
+                    command.due_at,
+                    command.priority,
                 ),
             )
             return command
 
-    def claim_command(self, *, worker_id: str) -> Command | None:
+    def claim_command(self, *, worker_id: str, now: float | None = None) -> Command | None:
+        moment = self._clock() if now is None else now
         with self._lock, self._transaction() as connection:
             if self._command_lease is not None:
                 connection.execute(
@@ -464,8 +516,11 @@ class SQLiteStateStore:
                     (self._clock() - self._command_lease,),
                 )
             row = connection.execute(
-                "SELECT " + _COMMAND_COLUMNS + " FROM commands "
-                "WHERE status = 'pending' ORDER BY created_at, id LIMIT 1"
+                "SELECT " + _COMMAND_COLUMNS_QUALIFIED + " FROM commands c "
+                "JOIN runs r ON r.run_id = c.run_id "
+                "WHERE c.status = 'pending' AND c.due_at <= ? AND r.status = 'running' "
+                "ORDER BY c.priority DESC, c.due_at, c.created_at, c.id LIMIT 1",
+                (moment,),
             ).fetchone()
             if row is None:
                 return None
@@ -480,6 +535,121 @@ class SQLiteStateStore:
             command.claimed_at = claimed_at
             command.claimed_by = worker_id
             return command
+
+    def next_pending_due(self, *, run_id: str) -> float | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT MIN(due_at) FROM commands WHERE run_id = ? AND status = 'pending'",
+                (run_id,),
+            ).fetchone()
+        return None if row is None or row[0] is None else float(row[0])
+
+    def has_open_command(self, *, run_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM commands WHERE run_id = ? "
+                "AND status IN ('pending', 'claimed') LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        return row is not None
+
+    def try_admit_run(
+        self,
+        *,
+        run_id: str,
+        active_limit: int | None,
+        label_limits: Mapping[str, int] | None,
+        now: float | None = None,
+    ) -> bool:
+        with self._lock, self._transaction() as connection:
+            target = connection.execute(
+                "SELECT status, labels, version FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if target is None or target[0] != RunStatus.QUEUED.value:
+                return False
+            active_rows = connection.execute(
+                "SELECT labels FROM runs WHERE status = ?", (RunStatus.RUNNING.value,)
+            ).fetchall()
+            active_labels = [json.loads(row[0]) if row[0] else {} for row in active_rows]
+            if active_limit is not None and len(active_labels) >= active_limit:
+                return False
+            target_labels = json.loads(target[1]) if target[1] else {}
+            for spec, limit in (label_limits or {}).items():
+                key, sep, value = spec.partition(":")
+                if not sep or target_labels.get(key) != value:
+                    continue
+                matching = sum(1 for labels in active_labels if labels.get(key) == value)
+                if matching >= limit:
+                    return False
+            updated_at = self._clock() if now is None else now
+            cursor = connection.execute(
+                "UPDATE runs SET status = ?, version = version + 1, updated_at = ? "
+                "WHERE run_id = ? AND status = ?",
+                (RunStatus.RUNNING.value, updated_at, run_id, RunStatus.QUEUED.value),
+            )
+            return cursor.rowcount > 0
+
+    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord:
+        try:
+            payload_json = self._codec.dumps(payload)
+        except (TypeError, ValueError) as error:
+            raise StateSerializationError(f"signal payload is not serializable: {error}") from error
+        with self._lock, self._transaction() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if exists is None:
+                raise RunNotFoundError(f"run {run_id!r} not found")
+            created = self._clock()
+            record = SignalRecord(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                name=name,
+                payload=payload,
+                created_at=created,
+            )
+            connection.execute(
+                "INSERT INTO run_signals (id, run_id, name, payload, created_at, status, acked_at) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', NULL)",
+                (record.id, run_id, name, payload_json, created),
+            )
+            return record
+
+    def pending_signals(
+        self, *, run_id: str, name: str | None = None
+    ) -> list[SignalRecord]:
+        query = (
+            "SELECT id, run_id, name, payload, created_at, status, acked_at "
+            "FROM run_signals WHERE run_id = ? AND status = 'pending'"
+        )
+        params: list[Any] = [run_id]
+        if name is not None:
+            query += " AND name = ?"
+            params.append(name)
+        query += " ORDER BY created_at, id"
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        return [
+            SignalRecord(
+                id=row[0],
+                run_id=row[1],
+                name=row[2],
+                payload=self._codec.loads(row[3]),
+                created_at=row[4],
+                status=row[5],
+                acked_at=row[6],
+            )
+            for row in rows
+        ]
+
+    def ack_signals(self, *, signal_ids: Sequence[str]) -> None:
+        with self._lock, self._transaction() as connection:
+            for signal_id in signal_ids:
+                connection.execute(
+                    "UPDATE run_signals SET status = 'acked', acked_at = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (self._clock(), signal_id),
+                )
 
     def renew_command(self, *, command_id: str, worker_id: str) -> bool:
         with self._lock, self._transaction() as connection:
@@ -559,7 +729,6 @@ class SQLiteStateStore:
         return (
             stage.name,
             stage.status.value,
-            stage.attempts,
             stage.visits,
             stage.started_at,
             stage.finished_at,
@@ -577,7 +746,8 @@ def _summary_from_row(row: Any) -> RunSummary:
         created_at=row[3],
         updated_at=row[4],
         error=row[5],
-        parent_run_id=row[6],
+        labels=json.loads(row[6]) if row[6] else {},
+        priority=row[7],
     )
 
 
@@ -593,4 +763,6 @@ def _command_from_row(row: Any) -> Command:
         done_at=row[7],
         result=row[8],
         kind=CommandKind(row[9]),
+        due_at=row[10],
+        priority=row[11],
     )

@@ -1,14 +1,17 @@
 """Job and Stage definitions.
 
 A :class:`Stage` is an ordered plan of :class:`Job` steps. A plain ``Job`` runs
-after the previous step; :func:`parallel` groups Jobs that may run concurrently
-(bounded by ``Stage.concurrency``). ``@stage`` builds a Stage with a single Job,
-so the 0.3 shape of a stage stays available for simple steps.
+after the previous step; :func:`parallel` groups Jobs that may run concurrently,
+capped by the group's ``max_workers``. ``Stage.next_stages`` is a successor plan
+written the same way: a sequence runs serially, a ``parallel(...)`` group runs
+concurrently, capped by its own ``max_workers``. ``@stage`` builds a Stage with
+a single Job, so the 0.3 shape of a stage stays available for simple steps.
 """
 
 from __future__ import annotations
 
 import inspect
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -22,6 +25,11 @@ from .errors import FlowConfigError
 class OnError(str, Enum):
     ABORT = "abort"
     SKIP = "skip"
+
+
+class Backend(str, Enum):
+    THREAD = "thread"
+    PROCESS = "process"
 
 
 @dataclass(frozen=True)
@@ -38,14 +46,16 @@ class RetryPolicy:
 
 JobCallable = Callable[[Context[Any]], Any]
 P = TypeVar("P")
+T = TypeVar("T")
 
 _HOOK_KINDS = ("start", "end", "error")
+_HOOK_ARITY = {"start": 1, "end": 1, "error": 2}
 
 
 class Hooks(Generic[P]):
-    """Lifecycle callbacks for one flow, stage or job.
+    """Ordered lifecycle listeners for one flow, stage or job.
 
-    Register one callable per event with the decorator methods::
+    Register any number of callables per event with the decorator methods::
 
         hooks = Hooks()
 
@@ -55,37 +65,31 @@ class Hooks(Generic[P]):
         @hooks.on_error
         def failed(ctx: Context[Any], error: BaseException) -> None: ...
 
-    A :class:`Flow` freezes every reachable ``Hooks`` object when it is built:
-    registering afterwards raises :class:`FlowConfigError`.
+    Listeners run in registration order. Hooks stay mutable at runtime:
+    ``add``/``remove``/``clear`` only affect later triggers, never a trigger
+    already in flight.
     """
 
     def __init__(
         self,
         *,
-        on_start: Callable[[P], Any] | None = None,
-        on_end: Callable[[P], Any] | None = None,
-        on_error: Callable[[P, BaseException], Any] | None = None,
-        strict: bool = False,
+        on_start: Callable[[P], Any] | Sequence[Callable[[P], Any]] | None = None,
+        on_end: Callable[[P], Any] | Sequence[Callable[[P], Any]] | None = None,
+        on_error: Callable[[P, BaseException], Any]
+        | Sequence[Callable[[P, BaseException], Any]]
+        | None = None,
     ) -> None:
-        self._callbacks: dict[str, Callable[..., Any]] = {}
-        self._frozen = False
-        self._strict = strict
-        if on_start is not None:
-            self.on_start(on_start)
-        if on_end is not None:
-            self.on_end(on_end)
-        if on_error is not None:
-            self.on_error(on_error)
-
-    @property
-    def strict(self) -> bool:
-        return self._strict
-
-    @strict.setter
-    def strict(self, value: bool) -> None:
-        if self._frozen:
-            raise FlowConfigError("hooks are frozen after Flow construction")
-        self._strict = value
+        self._callbacks: dict[str, tuple[Callable[..., Any], ...]] = {
+            kind: () for kind in _HOOK_KINDS
+        }
+        self._lock = threading.Lock()
+        for kind, value in (
+            ("start", on_start),
+            ("end", on_end),
+            ("error", on_error),
+        ):
+            for fn in _normalize_listeners(kind, value):
+                self._register(kind, fn)
 
     def on_start(self, fn: Callable[[P], Any]) -> Callable[[P], Any]:
         self._register("start", fn)
@@ -95,32 +99,131 @@ class Hooks(Generic[P]):
         self._register("end", fn)
         return fn
 
-    def on_error(self, fn: Callable[[P, BaseException], Any]) -> Callable[[P, BaseException], Any]:
+    def on_error(
+        self, fn: Callable[[P, BaseException], Any]
+    ) -> Callable[[P, BaseException], Any]:
         self._register("error", fn)
         return fn
 
+    def remove(self, kind: str, fn: Callable[..., Any]) -> None:
+        _validate_kind(kind)
+        with self._lock:
+            current = self._callbacks[kind]
+            if fn not in current:
+                return
+            self._callbacks[kind] = tuple(item for item in current if item != fn)
+
+    def clear(self, kind: str | None = None) -> None:
+        kinds = _HOOK_KINDS if kind is None else (_validate_kind(kind),)
+        with self._lock:
+            for item in kinds:
+                self._callbacks[item] = ()
+
     def _register(self, kind: str, fn: Callable[..., Any]) -> None:
-        if self._frozen:
-            raise FlowConfigError(f"hooks are frozen; cannot register on_{kind}")
         if not callable(fn):
             raise FlowConfigError(f"on_{kind} hook must be callable")
-        if kind in self._callbacks:
-            raise FlowConfigError(f"on_{kind} hook is already registered")
-        self._callbacks[kind] = fn
+        with self._lock:
+            current = self._callbacks[kind]
+            if fn in current:
+                raise FlowConfigError(f"on_{kind} hook is already registered")
+            self._callbacks[kind] = (*current, fn)
 
-    def _get(self, kind: str) -> Callable[..., Any] | None:
-        return self._callbacks.get(kind)
+    def _get(self, kind: str) -> tuple[Callable[..., Any], ...]:
+        _validate_kind(kind)
+        with self._lock:
+            return self._callbacks[kind]
+
+    def _replace(self, kind: str, listeners: tuple[Callable[..., Any], ...]) -> None:
+        with self._lock:
+            self._callbacks[kind] = listeners
 
     def _items(self) -> tuple[tuple[str, Callable[..., Any]], ...]:
-        return tuple(self._callbacks.items())
+        with self._lock:
+            return tuple(
+                (kind, fn)
+                for kind in _HOOK_KINDS
+                for fn in self._callbacks[kind]
+            )
+
+    def __getstate__(self) -> dict[str, Any]:
+        with self._lock:
+            return {"callbacks": dict(self._callbacks)}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._callbacks = dict(state["callbacks"])
+        self._lock = threading.Lock()
 
     def copy(self) -> Hooks[P]:
-        clone: Hooks[P] = Hooks(strict=self._strict)
-        clone._callbacks = dict(self._callbacks)
+        with self._lock:
+            callbacks = dict(self._callbacks)
+        clone: Hooks[P] = Hooks.__new__(Hooks)
+        clone._callbacks = callbacks
+        clone._lock = threading.Lock()
         return clone
 
-    def freeze(self) -> None:
-        object.__setattr__(self, "_frozen", True)
+    def validate(self, label: str = "") -> None:
+        """Reject listeners whose signature cannot accept the hook arguments."""
+        prefix = f"{label} " if label else ""
+        for kind, fn in self._items():
+            _validate_callable(fn, _HOOK_ARITY[kind], f"{prefix}on_{kind} hook")
+
+
+def _validate_kind(kind: str) -> str:
+    if kind not in _HOOK_KINDS:
+        raise FlowConfigError(
+            f"unknown hook kind {kind!r}; expected one of {', '.join(_HOOK_KINDS)}"
+        )
+    return kind
+
+
+def _normalize_listeners(
+    kind: str, value: Any
+) -> tuple[Callable[..., Any], ...]:
+    if value is None:
+        return ()
+    if callable(value):
+        return (value,)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        listeners = tuple(value)
+        for fn in listeners:
+            if not callable(fn):
+                raise FlowConfigError(f"on_{kind} hook must be callable")
+        return listeners
+    raise FlowConfigError(f"on_{kind} hook must be callable or a sequence of callables")
+
+
+def _validate_callable(fn: Any, arity: int, label: str) -> None:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return
+    if _binds(signature, arity):
+        return
+    params = tuple(signature.parameters.values())
+    if (
+        len(params) > arity
+        and params[0].name == "self"
+        and _binds(signature, arity + 1)
+    ):
+        # Class-body methods are still unbound when the definition is built;
+        # binding drops ``self`` and Flow re-validates the bound form.
+        return
+    raise FlowConfigError(f"{label} must accept {arity} argument(s)")
+
+
+def _binds(signature: inspect.Signature, arity: int) -> bool:
+    try:
+        signature.bind(*([object()] * arity))
+    except TypeError:
+        return False
+    return True
+
+
+def _normalize_executor(value: Backend | str) -> Backend:
+    try:
+        return Backend(value)
+    except ValueError as error:
+        raise FlowConfigError("executor must be 'thread' or 'process'") from error
 
 
 def _is_owner_method(cls: type[Any], fn: Any) -> bool:
@@ -146,22 +249,22 @@ def _bind_callable(cls: type[Any], owner: Any, fn: Any) -> Any:
 def _bind_hooks(cls: type[Any], owner: Any, hooks: Any) -> Any:
     if not isinstance(hooks, Hooks):
         return hooks
-    changed = False
+    rebound = hooks.copy()
     for kind in _HOOK_KINDS:
-        fn = hooks._get(kind)
-        if fn is None or not _is_owner_method(cls, fn):
-            continue
-        if not changed:
-            hooks = hooks.copy()
-            changed = True
-        hooks._callbacks[kind] = fn.__get__(owner, cls)
-    return hooks
+        listeners = hooks._get(kind)
+        bound = tuple(
+            fn.__get__(owner, cls) if _is_owner_method(cls, fn) else fn
+            for fn in listeners
+        )
+        if bound != listeners:
+            rebound._replace(kind, bound)
+    return rebound
 
 
 class Job(Generic[S]):
     """One leaf execution unit inside a stage.
 
-    ``required=False`` lets a failure be recorded while the stage continues.
+    ``on_error="skip"`` lets a failure be recorded while the stage continues.
     Both plain and ``async def`` callables are supported.
     """
 
@@ -172,8 +275,9 @@ class Job(Generic[S]):
         name: str | None = None,
         timeout: float | None = None,
         retry: RetryPolicy | None = None,
-        required: bool = True,
+        on_error: OnError | str = OnError.ABORT,
         hooks: Hooks[Context[S]] | None = None,
+        executor: Backend | str | None = None,
     ) -> None:
         if isinstance(fn, classmethod):
             raise FlowConfigError(
@@ -186,26 +290,48 @@ class Job(Generic[S]):
         self.name = name if name is not None else getattr(fn, "__name__", "")
         self.timeout = timeout
         self.retry = retry if retry is not None else RetryPolicy()
-        self.required = required
+        try:
+            self.on_error = OnError(on_error)
+        except ValueError as error:
+            raise FlowConfigError(
+                f"job {self.name!r} has invalid on_error {on_error!r}"
+            ) from error
         self.hooks: Hooks[Context[S]] = hooks if hooks is not None else Hooks()
+        self.executor = None if executor is None else _normalize_executor(executor)
         self._is_async = inspect.iscoroutinefunction(fn)
+        self._validate()
 
     def _bind(self, cls: type[Any], owner: Any) -> Job[S]:
         fn = self._fn if self._static else _bind_callable(cls, owner, self._fn)
         hooks = _bind_hooks(cls, owner, self.hooks)
-        if fn is self._fn and hooks is self.hooks:
-            return self
         rebound = Job(
             fn,
             name=self.name,
             timeout=self.timeout,
             retry=self.retry,
-            required=self.required,
+            on_error=self.on_error,
             hooks=hooks,
+            executor=self.executor,
         )
         rebound._static = self._static
         rebound._is_async = self._is_async
         return rebound
+
+    def _validate(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise FlowConfigError("job must have a non-empty name")
+        if self.timeout is not None and self.timeout <= 0:
+            raise FlowConfigError("timeout must be positive")
+        if not isinstance(self.retry, RetryPolicy):
+            raise FlowConfigError("retry must be a RetryPolicy")
+        if not isinstance(self.on_error, OnError):
+            raise FlowConfigError("on_error must be OnError")
+        if self.executor is not None:
+            _normalize_executor(self.executor)
+        if not isinstance(self.hooks, Hooks):
+            raise FlowConfigError("hooks must be a Hooks instance")
+        self.hooks.validate()
+        _validate_callable(self._fn, 1, "job")
 
     def run(self, ctx: Context[S]) -> Any:
         return self._fn(ctx)
@@ -218,21 +344,55 @@ class Job(Generic[S]):
         return f"Job({self.name!r})"
 
 
+def _validate_workers(value: int | None) -> None:
+    """Reject anything but ``None`` or a positive, non-``bool`` integer."""
+    if value is None:
+        return
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise FlowConfigError("max_workers must be a positive integer")
+
+
 @dataclass(frozen=True)
-class ParallelGroup:
-    """Jobs that may run concurrently, capped by ``Stage.concurrency``."""
+class Group(Generic[T]):
+    """Entries that may run concurrently, capped by ``max_workers``."""
 
-    jobs: tuple[Job[Any], ...]
+    items: tuple[T, ...]
+    max_workers: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.items:
+            raise FlowConfigError("parallel group requires at least one entry")
+        _validate_workers(self.max_workers)
 
 
-JobStep = Job[Any] | ParallelGroup
+class JobGroup(Group[Job[Any]]):
+    """Jobs that may run concurrently.
+
+    ``max_workers=None`` starts every job at once; a positive integer caps how
+    many run at the same time, and ``1`` degrades the group to declaration
+    order.
+    """
+
+
+class StageGroup(Group[Any]):
+    """Successor stages that may run concurrently.
+
+    ``max_workers`` has the same meaning as on :class:`JobGroup`. Entries are
+    normalized to ``StageNode`` instances by :class:`Flow`.
+    """
+
+
+JobStep = Job[Any] | JobGroup
 JobPlan = JobStep | Sequence[JobStep]
 
 
-def _as_job_steps(plan: JobPlan) -> tuple[JobStep, ...]:
-    if isinstance(plan, (Job, ParallelGroup)):
+def plan_items(plan: Any) -> tuple[Any, ...]:
+    """Normalize a single entry, a group or a sequence into a tuple."""
+    if isinstance(plan, Group):
         return (plan,)
-    return tuple(plan)
+    if isinstance(plan, (list, tuple)):
+        return tuple(plan)
+    return (plan,)
 
 
 def job(
@@ -240,8 +400,9 @@ def job(
     name: str | None = None,
     timeout: float | None = None,
     retry: RetryPolicy | None = None,
-    required: bool = True,
+    on_error: OnError | str = OnError.ABORT,
     hooks: Hooks[Context[Any]] | None = None,
+    executor: Backend | str | None = None,
 ) -> Callable[[JobCallable], Job[Any]]:
     """Decorator form for defining a job from a function."""
 
@@ -251,26 +412,52 @@ def job(
             name=name,
             timeout=timeout,
             retry=retry,
-            required=required,
+            on_error=on_error,
             hooks=hooks,
+            executor=executor,
         )
 
     return decorate
 
 
-def parallel(*jobs: Job[Any]) -> ParallelGroup:
-    """Group jobs so they may execute concurrently (still capped by concurrency)."""
-    if not jobs:
-        raise FlowConfigError("parallel() requires at least one job")
-    for item in jobs:
-        if not isinstance(item, Job):
-            raise FlowConfigError(f"parallel() accepts Job instances, got {item!r}")
-    return ParallelGroup(tuple(jobs))
+def parallel(
+    *items: Job[Any] | NextStage, max_workers: int | None = None
+) -> JobGroup | StageGroup:
+    """Group entries so they may execute concurrently.
+
+    Passing only :class:`Job` instances builds a :class:`JobGroup`. Passing
+    only stage definitions (instances, classes or callables) builds a
+    :class:`StageGroup`. Mixing the two is rejected. ``max_workers=None``
+    starts every entry at once; a positive integer caps concurrency, and ``1``
+    serializes the group in declaration order.
+    """
+    if not items:
+        raise FlowConfigError("parallel() requires at least one entry")
+    _validate_workers(max_workers)
+    job_items = tuple(item for item in items if isinstance(item, Job))
+    if len(job_items) == len(items):
+        return JobGroup(job_items, max_workers)
+    if job_items:
+        raise FlowConfigError("parallel() cannot mix Job and Stage entries")
+    for item in items:
+        is_stage = (
+            isinstance(item, Stage)
+            or (isinstance(item, type) and issubclass(item, Stage))
+            or (callable(item) and not isinstance(item, type))
+        )
+        if not is_stage:
+            raise FlowConfigError(
+                f"parallel() accepts Job instances or stage definitions, got {item!r}"
+            )
+    return StageGroup(tuple(items), max_workers)
 
 
 def _bind_step(cls: type[Any], owner: Any, step: Any) -> Any:
-    if isinstance(step, ParallelGroup):
-        return ParallelGroup(tuple(_bind_job(cls, owner, job) for job in step.jobs))
+    if isinstance(step, JobGroup):
+        return JobGroup(
+            tuple(_bind_job(cls, owner, job) for job in step.items),
+            step.max_workers,
+        )
     return _bind_job(cls, owner, step)
 
 
@@ -284,30 +471,21 @@ class Stage(Generic[S]):
     """A coarse-grained business step, expressed as an ordered Job plan."""
 
     name: str = ""
-    timeout: float | None = None
-    on_error: OnError = OnError.ABORT
-    retry: RetryPolicy = RetryPolicy()
-    #: Stages that may start once this one succeeds. Declaration order carries
-    #: no meaning: ordering comes from these edges only. Unreachable stages are
-    #: listed by ``Flow.describe()`` as unused and never execute.
-    next_stages: tuple[str, ...] = ()
-    #: Cap on how many ``next_stages`` may run concurrently within one run.
-    #: The flow derives a per-run coordination policy from it.
-    next_limit: int | None = None
     #: Coordination policies acquired around this stage's own execution.
     policies: tuple[Policy, ...] = ()
-    #: Coordination policies acquired around each sub-run this stage starts.
-    sub_run_policies: tuple[Policy, ...] = ()
-    #: Upper bound on concurrent jobs inside one ``parallel`` group.
-    concurrency: int = 1
-    #: Persist the stage working copy and skip succeeded jobs on every rerun.
-    retry_unfinished: bool = True
-    #: Ordered Job plan: a Job is serial, a ParallelGroup may run concurrently.
-    #: A single step may be written directly; multiple steps use a sequence.
+    #: Execution backend for the whole stage attempt.
+    executor: Backend = Backend.THREAD
+    #: Ordered Job plan: a Job is serial, a JobGroup may run concurrently
+    #: (see :func:`parallel`). A single step may be written directly; multiple
+    #: steps use a sequence.
     jobs: JobPlan = ()
-    #: Lifecycle callbacks for every attempt of this stage. Bind methods of the
-    #: stage class in the class body, or pass a preconfigured ``Hooks`` object.
+    #: Lifecycle callbacks for the stage. Bind methods of the stage class in
+    #: the class body, or pass a preconfigured ``Hooks`` object.
     hooks: Hooks[Context[Any]] | None = None
+    #: Successor plan, written like ``jobs``: a sequence runs serially and
+    #: ``parallel(...)`` runs concurrently. A single stage may be written
+    #: directly; leaves leave it empty. Must be a value, not a method.
+    next_stages: NextStagePlan = ()
     _frozen: bool = False
 
     def __init__(
@@ -315,48 +493,29 @@ class Stage(Generic[S]):
         *,
         name: str | None = None,
         jobs: JobPlan | None = None,
-        timeout: float | None = None,
-        on_error: OnError | str | None = None,
-        retry: RetryPolicy | None = None,
-        next_stages: tuple[str, ...] | None = None,
-        next_limit: int | None = None,
         policies: tuple[Policy, ...] | None = None,
-        sub_run_policies: tuple[Policy, ...] | None = None,
-        concurrency: int | None = None,
-        retry_unfinished: bool | None = None,
         hooks: Hooks[Context[Any]] | None = None,
+        executor: Backend | str | None = None,
     ) -> None:
         if name is not None:
             self.name = name
         if jobs is not None:
             self.jobs = jobs
-        if timeout is not None:
-            self.timeout = timeout
-        if on_error is not None:
-            self.on_error = OnError(on_error)
-        if retry is not None:
-            self.retry = retry
-        if next_stages is not None:
-            self.next_stages = next_stages
-        if next_limit is not None:
-            self.next_limit = next_limit
         if policies is not None:
             self.policies = policies
-        if sub_run_policies is not None:
-            self.sub_run_policies = sub_run_policies
-        if concurrency is not None:
-            self.concurrency = concurrency
-        if retry_unfinished is not None:
-            self.retry_unfinished = retry_unfinished
         if hooks is not None:
             self.hooks = hooks
+        if executor is not None:
+            self.executor = _normalize_executor(executor)
         configured = self.hooks if self.hooks is not None else Hooks()
         if not isinstance(configured, Hooks):
             raise FlowConfigError(f"stage {self.name!r} hooks must be a Hooks instance")
         self.jobs = tuple(
-            _bind_step(type(self), self, step) for step in _as_job_steps(self.jobs)
+            _bind_step(type(self), self, step) for step in plan_items(self.jobs)
         )
-        self.hooks = _bind_hooks(type(self), self, configured.copy())
+        self.hooks = _bind_hooks(type(self), self, configured)
+        self.executor = _normalize_executor(self.executor)
+        self._validate()
 
     def __setattr__(self, name: str, value: Any) -> None:
         if getattr(self, "_frozen", False):
@@ -366,22 +525,69 @@ class Stage(Generic[S]):
         object.__setattr__(self, name, value)
 
     def freeze(self) -> None:
-        """Make the stage read-only and stop accepting hook registrations."""
+        """Make the stage attributes read-only after Flow construction."""
         if self._frozen:
             return
-        if self.hooks is not None:
-            self.hooks.freeze()
-        for job in self.iter_jobs():
-            job.hooks.freeze()
         object.__setattr__(self, "_frozen", True)
+
+    def _validate(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise FlowConfigError(f"stage {self!r} must have a non-empty name")
+        _normalize_executor(self.executor)
+        if not isinstance(self.policies, tuple) or not all(
+            isinstance(policy, Policy) for policy in self.policies
+        ):
+            raise FlowConfigError(
+                f"stage {self.name!r} policies must be a tuple of Policy instances"
+            )
+        if not isinstance(self.hooks, Hooks):
+            raise FlowConfigError(
+                f"stage {self.name!r} hooks must be a Hooks instance"
+            )
+        self.hooks.validate(f"stage {self.name!r}")
+        self._validate_jobs()
+
+    def _validate_jobs(self) -> None:
+        if not isinstance(self.jobs, tuple) or not self.jobs:
+            raise FlowConfigError(f"stage {self.name!r} requires at least one job")
+        seen: set[str] = set()
+        for step in self.jobs:
+            if isinstance(step, JobGroup):
+                jobs: tuple[Any, ...] = step.items
+            elif isinstance(step, Job):
+                jobs = (step,)
+            else:
+                raise FlowConfigError(
+                    f"stage {self.name!r} jobs must contain Job or JobGroup entries"
+                )
+            for job in jobs:
+                if not isinstance(job, Job):
+                    raise FlowConfigError(
+                        f"stage {self.name!r} parallel groups must contain Job instances"
+                    )
+                if job.name in seen:
+                    raise FlowConfigError(
+                        f"stage {self.name!r} has duplicate job name {job.name!r}"
+                    )
+                seen.add(job.name)
+                job._validate()
+                if self.executor == Backend.PROCESS and job.executor == Backend.PROCESS:
+                    raise FlowConfigError(
+                        f"stage {self.name!r} already uses the process executor; "
+                        f"nested process job {job.name!r} is not supported"
+                    )
 
     def iter_jobs(self) -> tuple[Job[Any], ...]:
         """Every job of the plan in declaration order."""
         return tuple(
             job
-            for step in _as_job_steps(self.jobs)
-            for job in (step.jobs if isinstance(step, ParallelGroup) else (step,))
+            for step in plan_items(self.jobs)
+            for job in (step.items if isinstance(step, JobGroup) else (step,))
         )
+
+
+NextStage = Stage[Any] | type[Stage[Any]] | Callable[[Context[Any]], Any]
+NextStagePlan = NextStage | StageGroup | Sequence[NextStage | StageGroup]
 
 
 class FunctionStage(Stage[Any]):
@@ -392,41 +598,26 @@ class FunctionStage(Stage[Any]):
         fn: JobCallable,
         *,
         name: str | None = None,
-        timeout: float | None = None,
-        on_error: OnError | str = OnError.ABORT,
-        retry: RetryPolicy | None = None,
-        next_stages: tuple[str, ...] = (),
-        next_limit: int | None = None,
         policies: tuple[Policy, ...] = (),
-        sub_run_policies: tuple[Policy, ...] = (),
         hooks: Hooks[Context[Any]] | None = None,
+        executor: Backend | str = Backend.THREAD,
     ) -> None:
         resolved = name if name is not None else getattr(fn, "__name__", "")
         super().__init__(
             name=resolved,
             jobs=(Job(fn, name=resolved),),
-            timeout=timeout,
-            on_error=on_error,
-            retry=retry,
-            next_stages=next_stages,
-            next_limit=next_limit,
             policies=policies,
-            sub_run_policies=sub_run_policies,
             hooks=hooks,
+            executor=executor,
         )
 
 
 def stage(
     *,
     name: str | None = None,
-    timeout: float | None = None,
-    on_error: OnError | str = OnError.ABORT,
-    retry: RetryPolicy | None = None,
-    next_stages: tuple[str, ...] = (),
-    next_limit: int | None = None,
     policies: tuple[Policy, ...] = (),
-    sub_run_policies: tuple[Policy, ...] = (),
     hooks: Hooks[Context[Any]] | None = None,
+    executor: Backend | str = Backend.THREAD,
 ) -> Callable[[JobCallable], FunctionStage]:
     """Decorator form for defining a single-job stage from a function."""
 
@@ -434,14 +625,9 @@ def stage(
         return FunctionStage(
             fn,
             name=name,
-            timeout=timeout,
-            on_error=on_error,
-            retry=retry,
-            next_stages=next_stages,
-            next_limit=next_limit,
             policies=policies,
-            sub_run_policies=sub_run_policies,
             hooks=hooks,
+            executor=executor,
         )
 
     return decorate

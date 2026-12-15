@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from helpers import chain
 
-from crawlflow import Flow, InMemoryStateStore, RetryPolicy, SQLiteStateStore, stage
+from crawlflow import Flow, InMemoryStateStore, SQLiteStateStore, stage
 
 
 @pytest.fixture(params=["memory", "sqlite"])
@@ -24,7 +24,7 @@ def failing_flow() -> Any:
     def collect(ctx: Any) -> None:
         ctx.state["collected"] = True
 
-    @stage(name="parse", retry=RetryPolicy(max_attempts=1))
+    @stage(name="parse")
     def parse(ctx: Any) -> None:
         if state["fail"]:
             raise RuntimeError("boom")

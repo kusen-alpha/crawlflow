@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>crawlflow 控制台</title>
+<style>
+:root {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --border: #dfe3e8;
+  --text: #1f2933;
+  --muted: #6b7785;
+  --accent: #0f766e;
+  --danger: #b42318;
+  --danger-bg: #fef3f2;
+  --ok: #067647;
+  --ok-bg: #ecfdf3;
+  --warn: #b54708;
+  --warn-bg: #fffaeb;
+  --run: #175cd3;
+  --run-bg: #eff8ff;
+  --gray-bg: #f2f4f7;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+}
+header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+header h1 { margin: 0; font-size: 16px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+button, select, input { font: inherit; }
+button {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { opacity: 0.9; color: #fff; }
+button.danger:hover { border-color: var(--danger); color: var(--danger); }
+select, input {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+main {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 16px 24px;
+  align-items: start;
+}
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  min-width: 0;
+}
+.panel h2 { margin: 0 0 8px; font-size: 15px; }
+.panel h3 { margin: 16px 0 8px; font-size: 14px; }
+#error {
+  margin: 12px 16px 0;
+  padding: 8px 12px;
+  border: 1px solid #fecdca;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  white-space: pre-wrap;
+}
+.error-box { color: var(--danger); white-space: pre-wrap; word-break: break-word; }
+#runs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: calc(100vh - 150px);
+  overflow: auto;
+}
+.run-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.run-row.active { border-color: var(--accent); background: #f0fdfa; }
+.run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.run-id { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-error {
+  margin-top: 4px;
+  color: var(--danger);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.badge {
+  display: inline-block;
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 18px;
+  background: var(--gray-bg);
+  color: var(--text);
+}
+.badge[data-status="running"], .badge[data-status="queued"] {
+  background: var(--run-bg);
+  color: var(--run);
+}
+.badge[data-status="waiting"], .badge[data-status="paused"] {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.badge[data-status="succeeded"] { background: var(--ok-bg); color: var(--ok); }
+.badge[data-status="failed"] { background: var(--danger-bg); color: var(--danger); }
+.detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: flex-start;
+}
+.detail-head h2 { margin: 0; word-break: break-all; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.inline { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.wait-box {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #fedf89;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.stage {
+  border: 1px solid var(--border);
+  border-left: 4px solid #98a2b3;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+.stage[data-status="running"], .stage[data-status="queued"] { border-left-color: var(--run); }
+.stage[data-status="succeeded"] { border-left-color: var(--ok); }
+.stage[data-status="failed"] { border-left-color: var(--danger); }
+.stage[data-status="paused"], .stage[data-status="waiting"] {
+  border-left-color: var(--warn);
+}
+.stage-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.stage-name { font-weight: 600; }
+.stage-meta { color: var(--muted); font-size: 12px; }
+.stage-actions { margin-left: auto; display: flex; gap: 6px; }
+.jobs {
+  margin: 6px 0 0 16px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.job { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.job-name { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #101828;
+  color: #f2f4f7;
+  overflow: auto;
+  max-height: 320px;
+  font-size: 12px;
+}
+details { margin-top: 14px; }
+summary { cursor: pointer; font-weight: 600; }
+.event { padding: 4px 0; border-bottom: 1px dashed var(--border); font-size: 12px; }
+.event:last-child { border-bottom: none; }
+.event-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.event-type { font-weight: 600; }
+.event-data { color: var(--muted); word-break: break-all; margin-top: 2px; }
+.empty { color: var(--muted); padding: 8px 0; }
+@media (max-width: 820px) {
+  main { grid-template-columns: 1fr; }
+  #runs { max-height: 300px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>crawlflow 控制台</h1>
+  <div class="toolbar">
+    <select id="status-filter" aria-label="状态过滤">
+      <option value="">全部状态</option>
+      <option value="queued">queued</option>
+      <option value="running">running</option>
+      <option value="waiting">waiting</option>
+      <option value="paused">paused</option>
+      <option value="succeeded">succeeded</option>
+      <option value="failed">failed</option>
+      <option value="cancelled">cancelled</option>
+    </select>
+    <label class="inline"><input type="checkbox" id="auto-refresh" checked> 自动刷新</label>
+    <button id="refresh" class="primary">刷新</button>
+    <span id="updated" class="muted"></span>
+  </div>
+</header>
+<div id="error" class="hidden"></div>
+<main>
+  <section class="panel">
+    <h2>运行列表</h2>
+    <div id="runs"><div class="empty">加载中…</div></div>
+  </section>
+  <section class="panel">
+    <div id="detail-empty" class="empty">选择左侧运行查看进度与异常</div>
+    <div id="detail" class="hidden">
+      <div class="detail-head">
+        <div>
+          <h2><span id="d-run-id"></span> <span id="d-status"></span></h2>
+          <div id="d-meta" class="muted"></div>
+        </div>
+        <div class="actions">
+          <label class="inline">重试模式
+            <select id="retry-mode">
+              <option value="unfinished">跳过已完成 Job</option>
+              <option value="all">整段重跑</option>
+            </select>
+          </label>
+          <button id="btn-pause" class="hidden">暂停</button>
+          <button id="btn-resume" class="hidden">恢复</button>
+          <button id="btn-cancel" class="danger hidden">取消</button>
+        </div>
+      </div>
+      <div id="d-error" class="error-box hidden"></div>
+      <div id="d-wait" class="wait-box hidden">
+        <span>等待信号: <span id="d-wait-names"></span></span>
+        <input id="signal-name" placeholder="信号名">
+        <input id="signal-payload" placeholder="payload JSON（可留空）">
+        <button id="btn-signal" class="primary">发送信号</button>
+      </div>
+      <h3>Stage / Job</h3>
+      <div id="d-stages"></div>
+      <details>
+        <summary>状态（state）</summary>
+        <pre id="d-state"></pre>
+      </details>
+      <details>
+        <summary>事件时间线（最近 200 条，新→旧）</summary>
+        <div id="d-events"></div>
+      </details>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const API_PREFIX = __API_PREFIX_JSON__;
+const API_ROOT = window.location.pathname.replace(/\/ui\/?$/, "") + API_PREFIX;
+const STATUS_LABELS = {
+  queued: "排队中",
+  running: "运行中",
+  waiting: "等待中",
+  paused: "已暂停",
+  succeeded: "成功",
+  failed: "失败",
+  cancelled: "已取消",
+  pending: "等待",
+};
+const $ = (id) => document.getElementById(id);
+let selectedRunId = null;
+let lastSignalRun = null;
+let lastSignalKey = null;
+let currentRuns = [];
+let busy = false;
+
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined && text !== null) element.textContent = String(text);
+  return element;
+}
+
+function badge(status) {
+  const element = node("span", "badge", STATUS_LABELS[status] || status);
+  element.dataset.status = status;
+  return element;
+}
+
+function enc(value) {
+  return encodeURIComponent(String(value));
+}
+
+function formatTime(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return String(seconds);
+  return date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function formatDuration(start, end) {
+  if (!start || !end) return "";
+  const delta = Math.max(0, end - start);
+  return delta < 1 ? `${Math.round(delta * 1000)}ms` : `${delta.toFixed(1)}s`;
+}
+
+function durationText(item) {
+  const text = formatDuration(item.started_at, item.finished_at);
+  return text ? ` · 耗时 ${text}` : "";
+}
+
+function showError(message) {
+  const box = $("error");
+  box.textContent = message;
+  box.classList.remove("hidden");
+}
+
+function hideError() {
+  $("error").classList.add("hidden");
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(API_ROOT + path, options);
+  const text = await response.text();
+  let body = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch (_) {
+      body = text;
+    }
+  }
+  if (!response.ok) {
+    const detail = body && typeof body === "object" ? body.detail : body;
+    const suffix = typeof detail === "string" ? detail : JSON.stringify(detail);
+    throw new Error(`HTTP ${response.status}: ${suffix || response.statusText}`);
+  }
+  return body;
+}
+
+function post(path, body) {
+  const options = { method: "POST" };
+  if (body !== undefined) {
+    options.headers = { "content-type": "application/json" };
+    options.body = JSON.stringify(body);
+  }
+  return api(path, options);
+}
+
+function runRow(run) {
+  const row = node("button", "run-row");
+  row.type = "button";
+  if (run.run_id === selectedRunId) row.classList.add("active");
+  const top = node("div", "run-top");
+  top.append(node("span", "run-id", run.run_id), badge(run.status));
+  row.append(top, node("div", "muted", `${run.flow_name} · ${formatTime(run.updated_at)}`));
+  if (run.error) row.append(node("div", "run-error", run.error));
+  row.addEventListener("click", () => selectRun(run.run_id));
+  return row;
+}
+
+function renderRuns() {
+  const container = $("runs");
+  container.replaceChildren();
+  if (!currentRuns.length) {
+    container.append(node("div", "empty", "暂无运行"));
+    return;
+  }
+  for (const run of currentRuns) container.append(runRow(run));
+}
+
+function selectRun(runId) {
+  selectedRunId = runId;
+  renderRuns();
+  loadDetail().catch((error) => showError(error.message));
+}
+
+async function loadRuns() {
+  const status = $("status-filter").value;
+  const query = new URLSearchParams({ limit: "100" });
+  if (status) query.set("status", status);
+  currentRuns = await api(`?${query.toString()}`);
+  renderRuns();
+}
+
+function stageCard(detail, stage) {
+  const card = node("div", "stage");
+  card.dataset.status = stage.status;
+  const head = node("div", "stage-head");
+  head.append(
+    node("span", "stage-name", stage.name),
+    badge(stage.status),
+    node(
+      "span",
+      "stage-meta",
+      `执行 ${stage.visits} 次${durationText(stage)}`
+    )
+  );
+  if (stage.status === "failed") {
+    const actions = node("div", "stage-actions");
+    const button = node("button", "primary", "重试");
+    button.addEventListener("click", () => act(() => {
+      const mode = $("retry-mode").value || "unfinished";
+      return post(`/${enc(detail.run_id)}/stages/${enc(stage.name)}/retry?mode=${enc(mode)}`);
+    }));
+    actions.append(button);
+    head.append(actions);
+  }
+  card.append(head);
+  if (stage.error) card.append(node("div", "error-box", stage.error));
+  const jobs = stage.jobs || [];
+  if (jobs.length) {
+    const list = node("ul", "jobs");
+    for (const job of jobs) {
+      const item = node("li", "job");
+      item.append(
+        node("span", "job-name", job.name),
+        badge(job.status),
+        node("span", "stage-meta", `尝试 ${job.attempts}${durationText(job)}`)
+      );
+      if (job.error) item.append(node("span", "error-box", `— ${job.error}`));
+      list.append(item);
+    }
+    card.append(list);
+  }
+  return card;
+}
+
+function renderDetail(detail, events) {
+  $("detail-empty").classList.add("hidden");
+  $("detail").classList.remove("hidden");
+  $("d-run-id").textContent = detail.run_id;
+  $("d-status").replaceChildren(badge(detail.status));
+  $("d-meta").textContent =
+    `${detail.flow_name} · 版本 ${detail.version} · 更新 ${formatTime(detail.updated_at)}`;
+
+  const errorBox = $("d-error");
+  if (detail.error) {
+    errorBox.textContent = detail.error;
+    errorBox.classList.remove("hidden");
+  } else {
+    errorBox.textContent = "";
+    errorBox.classList.add("hidden");
+  }
+
+  const status = detail.status;
+  $("btn-pause").classList.toggle("hidden", status !== "running");
+  $("btn-resume").classList.toggle("hidden", !["paused", "cancelled"].includes(status));
+  $("btn-cancel").classList.toggle(
+    "hidden",
+    !["queued", "running", "waiting", "paused"].includes(status)
+  );
+
+  const waits = detail.waits || [];
+  $("d-wait").classList.toggle("hidden", waits.length === 0 && status !== "waiting");
+  $("d-wait-names").textContent = waits.length
+    ? waits.map((wait) => {
+        const stage = wait.stage ? ` @${wait.stage}` : "";
+        const deadline = wait.deadline ? `（截止 ${formatTime(wait.deadline)}）` : "";
+        return `${wait.name}${stage}${deadline}`;
+      }).join("，")
+    : "（无）";
+  const waitKey = waits.map((wait) => wait.name).join(",");
+  if (selectedRunId !== lastSignalRun || waitKey !== lastSignalKey) {
+    if (selectedRunId !== lastSignalRun || !$("signal-name").value) {
+      $("signal-name").value = waits.length ? waits[0].name : "";
+    }
+    if (selectedRunId !== lastSignalRun) $("signal-payload").value = "";
+    lastSignalRun = selectedRunId;
+    lastSignalKey = waitKey;
+  }
+
+  const stagesBox = $("d-stages");
+  stagesBox.replaceChildren();
+  if (!detail.stages.length) stagesBox.append(node("div", "empty", "无 Stage"));
+  for (const stage of detail.stages) stagesBox.append(stageCard(detail, stage));
+
+  $("d-state").textContent = JSON.stringify(detail.state ?? {}, null, 2);
+
+  const eventsBox = $("d-events");
+  eventsBox.replaceChildren();
+  if (!events.length) eventsBox.append(node("div", "empty", "暂无事件"));
+  for (const event of [...events].reverse()) {
+    const row = node("div", "event");
+    const head = node("div", "event-head");
+    head.append(
+      node("span", "stage-meta", `#${event.seq}`),
+      node("span", "event-type", event.type),
+      node("span", "stage-meta", formatTime(event.at))
+    );
+    if (event.stage) head.append(node("span", "stage-meta", `@${event.stage}`));
+    row.append(head);
+    const data = event.data || {};
+    if (Object.keys(data).length) row.append(node("div", "event-data", JSON.stringify(data)));
+    eventsBox.append(row);
+  }
+}
+
+async function loadDetail() {
+  if (!selectedRunId) return;
+  const runId = selectedRunId;
+  const [detail, events] = await Promise.all([
+    api(`/${enc(runId)}`),
+    api(`/${enc(runId)}/events?limit=200`),
+  ]);
+  if (runId !== selectedRunId) return;
+  renderDetail(detail, events);
+}
+
+async function refreshAll() {
+  if (busy) return;
+  busy = true;
+  try {
+    await loadRuns();
+    if (selectedRunId) await loadDetail();
+    hideError();
+    $("updated").textContent =
+      `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    busy = false;
+  }
+}
+
+async function act(operation) {
+  try {
+    await operation();
+    hideError();
+    await refreshAll();
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
+$("refresh").addEventListener("click", refreshAll);
+$("status-filter").addEventListener("change", () => { refreshAll(); });
+$("auto-refresh").addEventListener("change", () => {
+  if ($("auto-refresh").checked) refreshAll();
+});
+$("btn-pause").addEventListener("click", () => {
+  act(() => post(`/${enc(selectedRunId)}/pause`));
+});
+$("btn-resume").addEventListener("click", () => {
+  act(() => post(`/${enc(selectedRunId)}/resume`));
+});
+$("btn-cancel").addEventListener("click", () => {
+  if (!window.confirm(`确定取消运行 ${selectedRunId}？`)) return;
+  act(() => post(`/${enc(selectedRunId)}/cancel`));
+});
+$("btn-signal").addEventListener("click", () => {
+  act(async () => {
+    const name = $("signal-name").value.trim();
+    if (!name) throw new Error("请填写信号名");
+    const raw = $("signal-payload").value.trim();
+    let payload = null;
+    if (raw) {
+      try {
+        payload = JSON.parse(raw);
+      } catch (_) {
+        throw new Error("payload 不是合法 JSON");
+      }
+    }
+    await post(`/${enc(selectedRunId)}/signals/${enc(name)}`, { payload });
+  });
+});
+
+setInterval(() => {
+  if ($("auto-refresh").checked) refreshAll();
+}, 2000);
+refreshAll();
+</script>
+</body>
+</html>

@@ -104,16 +104,6 @@ def test_retry_on_succeeded_run_conflicts(store: Any) -> None:
         ControlPlane(store=store).retry(run_id="ok-1", stage="only")
 
 
-def test_visible_stages_filter(store: Any, failing_flow: Any) -> None:
-    failed_run(store, failing_flow)
-    control = ControlPlane(store=store, visible_stages={"collect"})
-
-    assert [item["name"] for item in control.stages(run_id="r1")] == ["collect"]
-    detail = control.run(run_id="r1")
-    assert [item["name"] for item in detail["stages"]] == ["collect"]
-    with pytest.raises(NotFoundError):
-        control.retry(run_id="r1", stage="parse")
-
 
 def test_invalid_filters(store: Any, failing_flow: Any) -> None:
     failed_run(store, failing_flow)
@@ -173,13 +163,11 @@ def test_cancel_payload_and_event(store: Any) -> None:
     assert [event.type for event in store.events(run_id="r1")] == [EventType.RUN_CANCELLED]
 
 
-def test_events_and_children_require_an_existing_run(store: Any) -> None:
+def test_events_require_an_existing_run(store: Any) -> None:
     control = ControlPlane(store=store)
 
     with pytest.raises(NotFoundError, match="not found"):
         control.events(run_id="missing")
-    with pytest.raises(NotFoundError, match="not found"):
-        control.children(run_id="missing")
 
 
 def test_inject_rejects_empty_and_non_dict_state(store: Any) -> None:
@@ -220,38 +208,6 @@ def test_inject_into_succeeded_run_conflicts(store: Any) -> None:
     assert store.snapshot(run_id="r1").state == {}
 
 
-def test_retry_resets_the_descendants_of_the_stage(store: Any) -> None:
-    snapshot = make_snapshot(
-        run_id="r1", status=RunStatus.FAILED, stages=("parse", "upload"), state={}
-    )
-    snapshot.stages["parse"].status = StageStatus.FAILED
-    snapshot.stages["upload"].status = StageStatus.FAILED
-    store.create_run(snapshot=snapshot)
-
-    control = ControlPlane(store=store, descendants=lambda flow_name, stage: ("upload",))
-    control.retry(run_id="r1", stage="parse")
-
-    after = store.snapshot(run_id="r1")
-    assert after.status is RunStatus.RUNNING
-    assert after.stages["parse"].status is StageStatus.PENDING
-    assert after.stages["upload"].status is StageStatus.PENDING
-
-
-def test_retry_keeps_a_running_descendant_running(store: Any) -> None:
-    snapshot = make_snapshot(
-        run_id="r1", status=RunStatus.FAILED, stages=("parse", "upload"), state={}
-    )
-    snapshot.stages["parse"].status = StageStatus.FAILED
-    snapshot.stages["upload"].status = StageStatus.RUNNING
-    store.create_run(snapshot=snapshot)
-
-    control = ControlPlane(store=store, descendants=lambda flow_name, stage: ("upload",))
-    control.retry(run_id="r1", stage="parse")
-
-    after = store.snapshot(run_id="r1")
-    assert after.stages["parse"].status is StageStatus.PENDING
-    # another worker already owns that stage; resetting it would fork the run
-    assert after.stages["upload"].status is StageStatus.RUNNING
 
 
 def test_retry_and_resume_reject_a_leased_run(store: Any) -> None:

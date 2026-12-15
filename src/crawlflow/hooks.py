@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .state import (
     Command,
     CommandKind,
+    EventType,
     RunEvent,
     RunSnapshot,
     RunStatus,
     RunSummary,
+    SignalRecord,
     StateStore,
 )
 
@@ -42,6 +44,7 @@ class EventHooks:
         self._store = store
         self._strict = strict
         self._listeners: list[RunEventListener] = []
+        self._named: dict[str, list[RunEventListener]] = {}
         self._lock = threading.Lock()
         if on_event is not None:
             self._listeners.append(on_event)
@@ -63,6 +66,22 @@ class EventHooks:
             if listener in self._listeners:
                 self._listeners.remove(listener)
 
+    def subscribe(self, name: str, listener: RunEventListener) -> None:
+        if not isinstance(name, str) or not name:
+            raise ValueError("event name must be a non-empty string")
+        if not callable(listener):
+            raise TypeError("event listener must be callable")
+        with self._lock:
+            self._named.setdefault(name, []).append(listener)
+
+    def unsubscribe(self, name: str, listener: RunEventListener) -> None:
+        with self._lock:
+            bucket = self._named.get(name)
+            if bucket and listener in bucket:
+                bucket.remove(listener)
+            if bucket == []:
+                self._named.pop(name, None)
+
     def create_run(self, *, snapshot: RunSnapshot) -> RunSnapshot:
         return self._store.create_run(snapshot=snapshot)
 
@@ -82,8 +101,14 @@ class EventHooks:
 
     def append_event(self, *, event: RunEvent) -> RunEvent:
         stored = self._store.append_event(event=event)
+        raw_name = stored.data.get("name")
+        event_name = (
+            raw_name
+            if stored.type is EventType.CUSTOM and isinstance(raw_name, str)
+            else stored.type.value
+        )
         with self._lock:
-            listeners = tuple(self._listeners)
+            listeners = (*self._listeners, *self._named.get(event_name, ()))
         failure: Exception | None = None
         for listener in listeners:
             try:
@@ -106,12 +131,15 @@ class EventHooks:
         return self._store.events(run_id=run_id, after_seq=after_seq, limit=limit)
 
     def runs(
-        self, *, status: RunStatus | None = None, limit: int = 50
+        self,
+        *,
+        status: RunStatus | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int = 50,
     ) -> list[RunSummary]:
-        return self._store.runs(status=status, limit=limit)
-
-    def children(self, *, run_id: str) -> list[RunSummary]:
-        return self._store.children(run_id=run_id)
+        if labels is None:
+            return self._store.runs(status=status, limit=limit)
+        return self._store.runs(status=status, labels=labels, limit=limit)
 
     def enqueue_command(
         self,
@@ -119,11 +147,55 @@ class EventHooks:
         run_id: str,
         stage: str | None = None,
         kind: CommandKind = CommandKind.START,
+        due_at: float | None = None,
+        priority: int = 0,
     ) -> Command:
-        return self._store.enqueue_command(run_id=run_id, stage=stage, kind=kind)
+        if due_at is None and priority == 0:
+            return self._store.enqueue_command(run_id=run_id, stage=stage, kind=kind)
+        return self._store.enqueue_command(
+            run_id=run_id,
+            stage=stage,
+            kind=kind,
+            due_at=due_at,
+            priority=priority,
+        )
 
-    def claim_command(self, *, worker_id: str) -> Command | None:
-        return self._store.claim_command(worker_id=worker_id)
+    def claim_command(self, *, worker_id: str, now: float | None = None) -> Command | None:
+        if now is None:
+            return self._store.claim_command(worker_id=worker_id)
+        return self._store.claim_command(worker_id=worker_id, now=now)
+
+    def next_pending_due(self, *, run_id: str) -> float | None:
+        return self._store.next_pending_due(run_id=run_id)
+
+    def has_open_command(self, *, run_id: str) -> bool:
+        return self._store.has_open_command(run_id=run_id)
+
+    def try_admit_run(
+        self,
+        *,
+        run_id: str,
+        active_limit: int | None,
+        label_limits: Mapping[str, int] | None,
+        now: float | None = None,
+    ) -> bool:
+        return self._store.try_admit_run(
+            run_id=run_id,
+            active_limit=active_limit,
+            label_limits=label_limits,
+            now=now,
+        )
+
+    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord:
+        return self._store.add_signal(run_id=run_id, name=name, payload=payload)
+
+    def pending_signals(
+        self, *, run_id: str, name: str | None = None
+    ) -> list[SignalRecord]:
+        return self._store.pending_signals(run_id=run_id, name=name)
+
+    def ack_signals(self, *, signal_ids: Sequence[str]) -> None:
+        self._store.ack_signals(signal_ids=signal_ids)
 
     def renew_command(self, *, command_id: str, worker_id: str) -> bool:
         return self._store.renew_command(command_id=command_id, worker_id=worker_id)

@@ -8,23 +8,19 @@ from crawlflow import Flow, RunSnapshot, RunStatus, StageSnapshot
 from crawlflow.stage import as_stage
 
 
+def link(*stages: Any) -> Any:
+    """Wire stages into a linear chain via ``next_stages`` and return the entry."""
+    normalized = [as_stage(item) for item in stages]
+    if not normalized:
+        raise ValueError("link requires at least one stage")
+    for current, successor in zip(normalized, normalized[1:], strict=False):
+        current.next_stages = (successor,)
+    return normalized[0]
+
+
 def chain(name: str, *stages: Any) -> Flow[Any]:
-    """Wire stages into a linear flow: each stage points at the next one."""
-    items = [as_stage(item) for item in stages]
-    for current, following in zip(items, items[1:], strict=False):
-        current.next_stages = (following.name,)
-    return Flow(name=name, entry=(items[0].name,), stages=items)
-
-
-def flow(name: str, *stages: Any) -> Flow[Any]:
-    """Build a flow with explicit edges; stages without predecessors are entry."""
-    items = [as_stage(item) for item in stages]
-    roots = tuple(
-        stage.name
-        for stage in items
-        if not any(stage.name in other.next_stages for other in items)
-    )
-    return Flow(name=name, entry=roots, stages=items)
+    """Build a linear flow: stages execute in chain order."""
+    return Flow(name=name, entry=link(*stages))
 
 
 def make_snapshot(
@@ -33,7 +29,6 @@ def make_snapshot(
     status: RunStatus = RunStatus.RUNNING,
     stages: Sequence[str] = ("collect", "parse"),
     state: dict[str, Any] | None = None,
-    parent_run_id: str | None = None,
 ) -> RunSnapshot:
     return RunSnapshot(
         run_id=run_id,
@@ -44,7 +39,6 @@ def make_snapshot(
         updated_at=1.0,
         stages={name: StageSnapshot(name=name) for name in stages},
         state={"n": 1} if state is None else state,
-        parent_run_id=parent_run_id,
     )
 
 

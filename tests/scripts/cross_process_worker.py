@@ -9,12 +9,7 @@ import json
 import os
 import sys
 
-from crawlflow import (
-    Flow,
-    RetryPolicy,
-    SQLiteStateStore,
-    stage,
-)
+from crawlflow import Flow, SQLiteStateStore, stage
 from crawlflow.worker import execute_pending_command
 
 
@@ -22,12 +17,12 @@ def make_client():
     return {"ok": True}
 
 
-@stage(name="resource", next_stages=("work",))
+@stage(name="resource")
 def resource(ctx):
     ctx.acquire("client", make_client)
 
 
-@stage(name="work", retry=RetryPolicy(max_attempts=1))
+@stage(name="work")
 def work(ctx):
     assert ctx.acquire("client", make_client)["ok"]
     ctx.state["collected"] = True
@@ -37,7 +32,8 @@ def work(ctx):
 
 
 def build(db_path):
-    flow = Flow(name="cross", entry=("resource",), stages=[resource, work])
+    resource.next_stages = (work,)
+    flow = Flow(name="cross", entry=resource)
     store = SQLiteStateStore(db_path)
     return flow.build(store=store), store
 

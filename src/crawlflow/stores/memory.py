@@ -6,7 +6,7 @@ import copy
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ..errors import (
@@ -26,6 +26,7 @@ from ..state import (
     RunSnapshot,
     RunStatus,
     RunSummary,
+    SignalRecord,
     StateStore,
 )
 
@@ -55,6 +56,7 @@ class InMemoryStateStore:
         self._next_seq: dict[str, int] = {}
         self._commands: dict[str, Command] = {}
         self._leases: dict[str, tuple[str, float]] = {}
+        self._signals: dict[str, SignalRecord] = {}
 
     @property
     def command_lease(self) -> float | None:
@@ -93,7 +95,9 @@ class InMemoryStateStore:
                 stages={name: copy.deepcopy(stage) for name, stage in found.stages.items()},
                 state=copy.deepcopy(found.state) if include_state else {},
                 error=found.error,
-                parent_run_id=found.parent_run_id,
+                labels=dict(found.labels),
+                priority=found.priority,
+                waits=copy.deepcopy(found.waits),
             )
 
     def run_status(self, *, run_id: str) -> RunStatus | None:
@@ -102,6 +106,7 @@ class InMemoryStateStore:
             return found.status if found is not None else None
 
     def save_snapshot(self, *, snapshot: RunSnapshot, expected_version: int) -> int:
+        self.check_state(state=snapshot.state)
         with self._lock:
             current = self._runs.get(snapshot.run_id)
             if current is None:
@@ -129,7 +134,7 @@ class InMemoryStateStore:
                 type=event.type,
                 at=event.at,
                 stage=event.stage,
-                data=dict(event.data),
+                data=copy.deepcopy(event.data),
             )
             timeline.append(stored)
             if self._max_events is not None and len(timeline) > self._max_events:
@@ -153,25 +158,25 @@ class InMemoryStateStore:
             ]
         return selected if limit is None else selected[:limit]
 
-    def runs(self, *, status: RunStatus | None = None, limit: int = 50) -> list[RunSummary]:
+    def runs(
+        self,
+        *,
+        status: RunStatus | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int = 50,
+    ) -> list[RunSummary]:
         with self._lock:
-            found = [
-                snapshot
-                for snapshot in self._runs.values()
-                if status is None or snapshot.status is status
-            ]
+            found = []
+            for snapshot in self._runs.values():
+                if status is not None and snapshot.status is not status:
+                    continue
+                if labels and any(
+                    snapshot.labels.get(k) != v for k, v in labels.items()
+                ):
+                    continue
+                found.append(snapshot)
         found.sort(key=lambda item: item.updated_at, reverse=True)
         return [snapshot.summary() for snapshot in found[:limit]]
-
-    def children(self, *, run_id: str) -> list[RunSummary]:
-        with self._lock:
-            found = [
-                snapshot
-                for snapshot in self._runs.values()
-                if snapshot.parent_run_id == run_id
-            ]
-        found.sort(key=lambda item: item.created_at)
-        return [snapshot.summary() for snapshot in found]
 
     def enqueue_command(
         self,
@@ -179,6 +184,8 @@ class InMemoryStateStore:
         run_id: str,
         stage: str | None = None,
         kind: CommandKind = CommandKind.START,
+        due_at: float | None = None,
+        priority: int = 0,
     ) -> Command:
         with self._lock:
             if run_id not in self._runs:
@@ -188,26 +195,38 @@ class InMemoryStateStore:
                     existing.run_id == run_id
                     and existing.stage == stage
                     and existing.kind is kind
-                    and existing.status in (CommandStatus.PENDING, CommandStatus.CLAIMED)
+                    and existing.status is CommandStatus.PENDING
                 ):
                     return copy.deepcopy(existing)
+            created = self._clock()
             command = Command(
                 id=uuid.uuid4().hex,
                 run_id=run_id,
                 stage=stage,
                 status=CommandStatus.PENDING,
-                created_at=self._clock(),
+                created_at=created,
                 kind=kind,
+                due_at=created if due_at is None else due_at,
+                priority=priority,
             )
             self._commands[command.id] = command
             return copy.deepcopy(command)
 
-    def claim_command(self, *, worker_id: str) -> Command | None:
+    def _claimable(self, command: Command, now: float) -> bool:
+        if command.status is not CommandStatus.PENDING:
+            return False
+        if command.due_at > now:
+            return False
+        run = self._runs.get(command.run_id)
+        return run is not None and run.status is RunStatus.RUNNING
+
+    def claim_command(self, *, worker_id: str, now: float | None = None) -> Command | None:
         with self._lock:
             self._reclaim_expired()
+            moment = self._clock() if now is None else now
             pending = sorted(
-                (item for item in self._commands.values() if item.status is CommandStatus.PENDING),
-                key=lambda item: (item.created_at, item.id),
+                (item for item in self._commands.values() if self._claimable(item, moment)),
+                key=lambda item: (-item.priority, item.due_at, item.created_at, item.id),
             )
             if not pending:
                 return None
@@ -216,6 +235,23 @@ class InMemoryStateStore:
             command.claimed_at = self._clock()
             command.claimed_by = worker_id
             return copy.deepcopy(command)
+
+    def next_pending_due(self, *, run_id: str) -> float | None:
+        with self._lock:
+            dues = [
+                item.due_at
+                for item in self._commands.values()
+                if item.run_id == run_id and item.status is CommandStatus.PENDING
+            ]
+        return min(dues) if dues else None
+
+    def has_open_command(self, *, run_id: str) -> bool:
+        with self._lock:
+            return any(
+                item.run_id == run_id
+                and item.status in (CommandStatus.PENDING, CommandStatus.CLAIMED)
+                for item in self._commands.values()
+            )
 
     def _reclaim_expired(self) -> None:
         if self._command_lease is None:
@@ -255,6 +291,73 @@ class InMemoryStateStore:
             command.status = CommandStatus.DONE
             command.done_at = self._clock()
             command.result = result
+
+    def try_admit_run(
+        self,
+        *,
+        run_id: str,
+        active_limit: int | None,
+        label_limits: Mapping[str, int] | None,
+        now: float | None = None,
+    ) -> bool:
+        with self._lock:
+            target = self._runs.get(run_id)
+            if target is None or target.status is not RunStatus.QUEUED:
+                return False
+            active = [run for run in self._runs.values() if run.status is RunStatus.RUNNING]
+            if active_limit is not None and len(active) >= active_limit:
+                return False
+            for spec, limit in (label_limits or {}).items():
+                key, sep, value = spec.partition(":")
+                if not sep or target.labels.get(key) != value:
+                    continue
+                matching = sum(1 for run in active if run.labels.get(key) == value)
+                if matching >= limit:
+                    return False
+            target.status = RunStatus.RUNNING
+            target.version += 1
+            target.updated_at = self._clock() if now is None else now
+            return True
+
+    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord:
+        try:
+            self._codec.dumps(payload)
+        except (TypeError, ValueError) as error:
+            raise StateSerializationError(f"signal payload is not serializable: {error}") from error
+        with self._lock:
+            if run_id not in self._runs:
+                raise RunNotFoundError(f"run {run_id!r} not found")
+            record = SignalRecord(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                name=name,
+                payload=copy.deepcopy(payload),
+                created_at=self._clock(),
+            )
+            self._signals[record.id] = record
+            return copy.deepcopy(record)
+
+    def pending_signals(
+        self, *, run_id: str, name: str | None = None
+    ) -> list[SignalRecord]:
+        with self._lock:
+            found = [
+                record
+                for record in self._signals.values()
+                if record.run_id == run_id
+                and record.status == "pending"
+                and (name is None or record.name == name)
+            ]
+        found.sort(key=lambda item: (item.created_at, item.id))
+        return [copy.deepcopy(item) for item in found]
+
+    def ack_signals(self, *, signal_ids: Sequence[str]) -> None:
+        with self._lock:
+            for signal_id in signal_ids:
+                record = self._signals.get(signal_id)
+                if record is not None and record.status == "pending":
+                    record.status = "acked"
+                    record.acked_at = self._clock()
 
     def claim_run(self, *, run_id: str, owner: str, lease: float) -> bool:
         if lease <= 0:

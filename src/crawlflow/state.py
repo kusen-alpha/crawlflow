@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 
 class RunStatus(str, Enum):
+    QUEUED = "queued"
     RUNNING = "running"
+    WAITING = "waiting"
     PAUSED = "paused"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
@@ -21,12 +24,17 @@ class StageStatus(str, Enum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
-    SKIPPED = "skipped"
 
 
 class EventType(str, Enum):
+    RUN_QUEUED = "run_queued"
     RUN_STARTED = "run_started"
     RUN_RESUMED = "run_resumed"
+    RUN_WAITING = "run_waiting"
+    SIGNAL_RECEIVED = "signal_received"
+    WAIT_TIMEOUT = "wait_timeout"
+    CLEANUP_FAILED = "cleanup_failed"
+    CUSTOM = "custom"
     RUN_SUCCEEDED = "run_succeeded"
     RUN_FAILED = "run_failed"
     RUN_PAUSED = "run_paused"
@@ -35,14 +43,10 @@ class EventType(str, Enum):
     STAGE_STARTED = "stage_started"
     STAGE_SUCCEEDED = "stage_succeeded"
     STAGE_FAILED = "stage_failed"
-    STAGE_SKIPPED = "stage_skipped"
-    STAGE_RETRY_SCHEDULED = "stage_retry_scheduled"
     JOB_STARTED = "job_started"
     JOB_FINISHED = "job_finished"
     JOB_FAILED = "job_failed"
     JOB_RETRY_SCHEDULED = "job_retry_scheduled"
-    SUB_RUN_STARTED = "sub_run_started"
-    SUB_RUN_FINISHED = "sub_run_finished"
     COMMAND_ENQUEUED = "command_enqueued"
     COMMAND_CLAIMED = "command_claimed"
     COMMAND_DONE = "command_done"
@@ -67,20 +71,41 @@ class JobSnapshot:
     started_at: float | None = None
     finished_at: float | None = None
     error: str | None = None
+    retry_at: float | None = None
+    retry_attempt: int = 0
 
 
 @dataclass
 class StageSnapshot:
     name: str
     status: StageStatus = StageStatus.PENDING
-    attempts: int = 0
     visits: int = 0
     started_at: float | None = None
     finished_at: float | None = None
     error: str | None = None
     jobs: dict[str, JobSnapshot] = field(default_factory=dict)
-    #: Stage working copy kept while a failed/interrupted stage can resume.
+    #: Stage working copy kept so failed/interrupted stages resume unfinished jobs.
     partial_state: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class WaitRecord:
+    stage: str
+    job: str | None
+    name: str
+    deadline: float | None
+    created_at: float
+
+
+@dataclass
+class SignalRecord:
+    id: str
+    run_id: str
+    name: str
+    payload: Any
+    created_at: float
+    status: str = "pending"
+    acked_at: float | None = None
 
 
 @dataclass
@@ -94,7 +119,9 @@ class RunSnapshot:
     stages: dict[str, StageSnapshot]
     state: dict[str, Any]
     error: str | None = None
-    parent_run_id: str | None = None
+    labels: dict[str, str] = field(default_factory=dict)
+    priority: int = 0
+    waits: list[WaitRecord] = field(default_factory=list)
 
     def summary(self) -> RunSummary:
         return RunSummary(
@@ -104,7 +131,8 @@ class RunSnapshot:
             created_at=self.created_at,
             updated_at=self.updated_at,
             error=self.error,
-            parent_run_id=self.parent_run_id,
+            labels=dict(self.labels),
+            priority=self.priority,
         )
 
 
@@ -116,7 +144,8 @@ class RunSummary:
     created_at: float
     updated_at: float
     error: str | None
-    parent_run_id: str | None = None
+    labels: dict[str, str] = field(default_factory=dict)
+    priority: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,6 +170,8 @@ class Command:
     done_at: float | None = None
     result: str | None = None
     kind: CommandKind = CommandKind.START
+    due_at: float = 0.0
+    priority: int = 0
 
 
 class Codec(Protocol):
@@ -180,9 +211,13 @@ class StateStore(Protocol):
         self, *, run_id: str, after_seq: int | None = None, limit: int | None = None
     ) -> list[RunEvent]: ...
 
-    def runs(self, *, status: RunStatus | None = None, limit: int = 50) -> list[RunSummary]: ...
-
-    def children(self, *, run_id: str) -> list[RunSummary]: ...
+    def runs(
+        self,
+        *,
+        status: RunStatus | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int = 50,
+    ) -> list[RunSummary]: ...
 
     def enqueue_command(
         self,
@@ -190,9 +225,32 @@ class StateStore(Protocol):
         run_id: str,
         stage: str | None = None,
         kind: CommandKind = CommandKind.START,
+        due_at: float | None = None,
+        priority: int = 0,
     ) -> Command: ...
 
-    def claim_command(self, *, worker_id: str) -> Command | None: ...
+    def claim_command(self, *, worker_id: str, now: float | None = None) -> Command | None: ...
+
+    def next_pending_due(self, *, run_id: str) -> float | None: ...
+
+    def has_open_command(self, *, run_id: str) -> bool: ...
+
+    def try_admit_run(
+        self,
+        *,
+        run_id: str,
+        active_limit: int | None,
+        label_limits: Mapping[str, int] | None,
+        now: float | None = None,
+    ) -> bool: ...
+
+    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord: ...
+
+    def pending_signals(
+        self, *, run_id: str, name: str | None = None
+    ) -> list[SignalRecord]: ...
+
+    def ack_signals(self, *, signal_ids: Sequence[str]) -> None: ...
 
     def renew_command(self, *, command_id: str, worker_id: str) -> bool: ...
 
@@ -215,6 +273,8 @@ def job_to_dict(job: JobSnapshot) -> dict[str, Any]:
         "started_at": job.started_at,
         "finished_at": job.finished_at,
         "error": job.error,
+        "retry_at": job.retry_at,
+        "retry_attempt": job.retry_attempt,
     }
 
 
@@ -226,6 +286,8 @@ def job_from_dict(obj: dict[str, Any]) -> JobSnapshot:
         started_at=obj["started_at"],
         finished_at=obj["finished_at"],
         error=obj["error"],
+        retry_at=obj.get("retry_at"),
+        retry_attempt=obj.get("retry_attempt", 0),
     )
 
 
@@ -233,7 +295,6 @@ def stage_to_dict(stage: StageSnapshot) -> dict[str, Any]:
     return {
         "name": stage.name,
         "status": stage.status.value,
-        "attempts": stage.attempts,
         "visits": stage.visits,
         "started_at": stage.started_at,
         "finished_at": stage.finished_at,
@@ -247,7 +308,6 @@ def stage_from_dict(obj: dict[str, Any]) -> StageSnapshot:
     return StageSnapshot(
         name=obj["name"],
         status=StageStatus(obj["status"]),
-        attempts=obj["attempts"],
         visits=obj.get("visits", 0),
         started_at=obj["started_at"],
         finished_at=obj["finished_at"],
@@ -258,6 +318,32 @@ def stage_from_dict(obj: dict[str, Any]) -> StageSnapshot:
         },
         partial_state=obj.get("partial_state"),
     )
+
+
+def waits_to_list(waits: Sequence[WaitRecord]) -> list[dict[str, Any]]:
+    return [
+        {
+            "stage": item.stage,
+            "job": item.job,
+            "name": item.name,
+            "deadline": item.deadline,
+            "created_at": item.created_at,
+        }
+        for item in waits
+    ]
+
+
+def waits_from_list(items: Sequence[dict[str, Any]]) -> list[WaitRecord]:
+    return [
+        WaitRecord(
+            stage=item["stage"],
+            job=item.get("job"),
+            name=item["name"],
+            deadline=item.get("deadline"),
+            created_at=item["created_at"],
+        )
+        for item in items
+    ]
 
 
 def event_from_dict(obj: dict[str, Any]) -> RunEvent:

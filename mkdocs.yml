@@ -1,5 +1,5 @@
 site_name: crawlflow
-site_description: 可嵌入的事件流引擎：DAG 调度、并发与限速、子 Run、暂停/注入、可续跑状态与可选 HTTP 控制面
+site_description: 可嵌入的事件流引擎：线性有序的 Stage 与 Job 计划、并发与限速、wait/signal、暂停/注入、可续跑状态与可选 HTTP 控制面
 docs_dir: docs
 site_dir: site
 

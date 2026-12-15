@@ -20,7 +20,6 @@ from crawlflow import (
     RunExistsError,
     RunNotFoundError,
     RunStatus,
-    SubRunError,
     stage,
 )
 from crawlflow.worker import claim_and_run
@@ -329,109 +328,7 @@ def test_resume_rejects_unknown_and_finished_runs() -> None:
         app_obj.close()
 
 
-# -------------------------------------------------------------------- sub-runs
-
-
-def test_create_child_and_execute_child() -> None:
-    store = InMemoryStateStore()
-    app_obj = App(store=store, flows=[quick_flow()], poll_interval=0.02)
-    try:
-        assert (
-            app_obj.create_child(
-                parent_run_id="p1", flow="quick", state={"seed": 1}, run_id="c1"
-            )
-            == "c1"
-        )
-        generated = app_obj.create_child(
-            parent_run_id="p1", flow="quick", state={}, run_id=None
-        )
-        assert generated and generated != "c1"
-
-        assert store.snapshot(run_id="c1").parent_run_id == "p1"
-
-        app_obj.execute_child("c1")
-        assert store.snapshot(run_id="c1").status is RunStatus.SUCCEEDED
-
-        with pytest.raises(RunNotFoundError):
-            app_obj.execute_child("ghost")
-    finally:
-        app_obj.close()
-
-
-def test_wait_for_children_times_out_when_a_child_never_stops() -> None:
-    store = InMemoryStateStore()
-    app_obj = App(store=store, flows=[quick_flow()], poll_interval=0.02)
-    try:
-        child_id = app_obj.create_child(
-            parent_run_id="p1", flow="quick", state={}, run_id="slow-child"
-        )
-        with pytest.raises(SubRunError, match="timed out after 0.05s"):
-            app_obj.wait_for_children(run_ids=[child_id], abort=lambda: False, timeout=0.05)
-        assert store.snapshot(run_id=child_id).status is RunStatus.RUNNING
-    finally:
-        app_obj.close()
-
-
-def test_wait_for_children_returns_as_soon_as_abort_fires() -> None:
-    store = InMemoryStateStore()
-    app_obj = App(store=store, flows=[quick_flow()], poll_interval=0.02)
-    try:
-        child_id = app_obj.create_child(
-            parent_run_id="p1", flow="quick", state={}, run_id="aborted-child"
-        )
-        assert (
-            app_obj.wait_for_children(run_ids=[child_id], abort=lambda: True) is None
-        )
-        assert store.snapshot(run_id=child_id).status is RunStatus.RUNNING
-    finally:
-        app_obj.close()
-
-
-def test_app_drives_sub_runs_through_its_own_sub_runner() -> None:
-    @stage(name="work")
-    def work(ctx: Any) -> None:
-        ctx.state["out"] = ctx.state.get("i", 0) * 2
-
-    child = chain("child", work)
-
-    @stage(name="fan")
-    def fan(ctx: Any) -> None:
-        ids = [ctx.spawn(flow="child", state={"i": i}) for i in range(2)]
-        summaries = ctx.join(ids)
-        ctx.state["statuses"] = sorted(summary.status.value for summary in summaries)
-
-    parent = chain("parent", fan)
-
-    store = InMemoryStateStore()
-    app_obj = App(store=store, flows=[parent, child], workers=2, poll_interval=0.02)
-    app_obj.open()
-    try:
-        app_obj.start(flow="parent", run_id="p1")
-        assert wait_until(
-            lambda: _status(store, "p1") is RunStatus.SUCCEEDED, timeout=30.0
-        )
-    finally:
-        app_obj.close()
-
-    snapshot = store.snapshot(run_id="p1")
-    assert snapshot.state["statuses"] == ["succeeded", "succeeded"]
-    children = store.children(run_id="p1")
-    assert sorted(store.snapshot(run_id=item.run_id).state["out"] for item in children) == [
-        0,
-        2,
-    ]
-
-
 # ------------------------------------------------------------------ internals
-
-
-def test_stage_descendants_resolve_registered_flows_and_ignore_unknown_ones() -> None:
-    app_obj = App(store=InMemoryStateStore(), flows=[quick_flow()], poll_interval=0.02)
-    try:
-        assert set(app_obj._stage_descendants("quick", "one")) == {"one", "two"}
-        assert app_obj._stage_descendants("missing", "one") == ()
-    finally:
-        app_obj.close()
 
 
 def test_recover_running_survives_a_failing_scan(

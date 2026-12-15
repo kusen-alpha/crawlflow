@@ -11,14 +11,15 @@ A context has two zones:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar
 
 from .errors import CrawlflowError
-from .state import RunSummary
 
 S = TypeVar("S")
+_EVENT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class RunServices(Protocol):
@@ -26,19 +27,20 @@ class RunServices(Protocol):
 
     def checkpoint(self) -> None: ...
 
-    def acquire(self, key: str, factory: Callable[[], Any]) -> Any: ...
-
-    def spawn(
+    def acquire(
         self,
-        *,
-        flow: str,
-        state: dict[str, Any] | None = None,
-        run_id: str | None = None,
-    ) -> str: ...
+        key: str,
+        factory: Callable[[], Any],
+        dispose: Callable[[Any], Any] | None = None,
+    ) -> Any: ...
 
-    def join(
-        self, run_ids: Sequence[str], *, timeout: float | None = None
-    ) -> list[RunSummary]: ...
+    def on_cleanup(self, fn: Callable[[], Any]) -> None: ...
+
+    def wait(
+        self, name: str, timeout: float | None = None, *, job: str | None = None
+    ) -> Any: ...
+
+    def emit(self, name: str, data: dict[str, Any]) -> None: ...
 
 
 @dataclass
@@ -62,62 +64,70 @@ class Context(Generic[S]):
             raise KeyError(f"state key {key!r} is missing at stage {self.stage!r}") from None
 
     def require_runtime(self, *, key: str) -> Any:
-        """Return ``runtime[key]`` or raise ``KeyError`` with a clear message."""
         try:
             return self.runtime[key]
         except KeyError:
             raise KeyError(f"runtime key {key!r} is missing at stage {self.stage!r}") from None
 
-    def acquire(self, key: str, factory: Callable[[], Any]) -> Any:
+    def acquire(
+        self,
+        key: str,
+        factory: Callable[[], Any],
+        *,
+        dispose: Callable[[Any], Any] | None = None,
+    ) -> Any:
         """Return ``runtime[key]``, building it once with ``factory`` if absent.
 
-        Safe under concurrency: parallel stages of one run share the object and
-        the factory runs at most once. This is how resource stages rebuild a
-        session or browser after a resume, without replaying anything.
+        ``dispose`` is registered on the current execution scope and invoked
+        when that scope closes (Run terminal state for thread scopes, child
+        exit for process scopes).
         """
         if self.services is None:
             raise CrawlflowError(
                 f"stage {self.stage!r} cannot acquire runtime resources without an engine"
             )
-        return self.services.acquire(key, factory)
+        if dispose is None:
+            return self.services.acquire(key, factory)
+        return self.services.acquire(key, factory, dispose)
+
+    def on_cleanup(self, fn: Callable[[], Any]) -> None:
+        """Register a cleanup callback for the current execution scope (LIFO)."""
+        if self.services is None:
+            raise CrawlflowError(
+                f"stage {self.stage!r} cannot register cleanup without an engine"
+            )
+        if not callable(fn):
+            raise TypeError("cleanup callback must be callable")
+        self.services.on_cleanup(fn)
+
+    def wait(self, name: str, *, timeout: float | None = None) -> Any:
+        """Wait for a named external signal; suspends the Run without holding threads."""
+        if not isinstance(name, str) or not name:
+            raise ValueError("wait name must be a non-empty string")
+        if timeout is not None and timeout <= 0:
+            raise ValueError("wait timeout must be > 0 or None")
+        if self.services is None:
+            raise CrawlflowError(
+                f"stage {self.stage!r} cannot wait for signals without an engine"
+            )
+        return self.services.wait(name, timeout, job=self.job)
+
+    def emit(self, name: str, data: Mapping[str, Any] | None = None) -> None:
+        """Append a custom event to this Run's timeline."""
+        if not isinstance(name, str) or not _EVENT_NAME.match(name):
+            raise ValueError(
+                "event name must match [A-Za-z0-9_.-]+"
+            )
+        if data is not None and not isinstance(data, Mapping):
+            raise TypeError("event data must be a mapping or None")
+        if self.services is None:
+            raise CrawlflowError(
+                f"stage {self.stage!r} cannot emit events without an engine"
+            )
+        self.services.emit(name, dict(data or {}))
 
     def checkpoint(self) -> None:
-        """Stop the stage cooperatively if the run was paused or cancelled.
-
-        Raises :class:`RunInterrupted`; the engine returns the stage to
-        ``pending`` so it runs again after a resume.
-        """
+        """Stop the stage cooperatively if the run was paused or cancelled."""
         if self.services is None:
             return
         self.services.checkpoint()
-
-    def spawn(
-        self,
-        *,
-        flow: str,
-        state: dict[str, Any] | None = None,
-        run_id: str | None = None,
-    ) -> str:
-        """Start a sub-run of another flow and return its run id (non-blocking)."""
-        if self.services is None:
-            raise CrawlflowError(
-                f"stage {self.stage!r} cannot spawn sub-runs without an engine"
-            )
-        return self.services.spawn(flow=flow, state=state, run_id=run_id)
-
-    def join(
-        self, run_ids: Sequence[str], *, timeout: float | None = None
-    ) -> list[RunSummary]:
-        """Block until every sub-run stops and return one summary per run.
-
-        Failures are data, not exceptions: inspect ``summary.status`` and
-        ``summary.error`` and decide whether to raise or to aggregate partial
-        results. Raises ``RunInterrupted`` only when *this* run was paused or
-        cancelled while waiting; raises ``SubRunError`` when ``timeout`` expires
-        first or when the executor has no spare worker left to run the children.
-        """
-        if self.services is None:
-            raise CrawlflowError(
-                f"stage {self.stage!r} cannot join sub-runs without an engine"
-            )
-        return self.services.join(run_ids, timeout=timeout)

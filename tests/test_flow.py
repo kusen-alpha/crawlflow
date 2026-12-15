@@ -3,18 +3,23 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from helpers import chain
+from helpers import link
 
 from crawlflow import (
+    Backend,
     Context,
     Flow,
     FlowConfigError,
     FunctionStage,
+    Hooks,
     InMemoryStateStore,
     Job,
+    OnError,
     Policy,
     RetryPolicy,
     Stage,
+    job,
+    parallel,
     stage,
 )
 
@@ -39,19 +44,18 @@ def test_duplicate_stage_names_rejected() -> None:
     with pytest.raises(FlowConfigError):
         Flow(
             name="f",
-            entry=("same",),
-            stages=[stage(name="same")(first), stage(name="same")(second)],
+            entry=link(stage(name="same")(first), stage(name="same")(second)),
         )
 
 
 def test_empty_flow_rejected() -> None:
     with pytest.raises(FlowConfigError):
-        Flow(name="f", entry=("only",), stages=[])
+        Flow(name="f", entry=None)  # type: ignore[arg-type]
 
 
 def test_empty_flow_name_rejected() -> None:
     with pytest.raises(FlowConfigError):
-        Flow(name="  ", entry=("only",), stages=[stage(name="only")(lambda ctx: None)])
+        Flow(name="  ", entry=stage(name="only")(lambda ctx: None))
 
 
 def test_stage_without_name_rejected() -> None:
@@ -59,16 +63,17 @@ def test_stage_without_name_rejected() -> None:
         pass
 
     with pytest.raises(FlowConfigError):
-        Flow(name="f", entry=("x",), stages=[Anonymous()])
+        Flow(name="f", entry=Anonymous())
 
 
 def test_plain_callable_uses_function_name() -> None:
     def collect(ctx: Any) -> None:
         pass
 
-    flow = Flow(name="f", entry=("collect",), stages=[collect])
+    flow = Flow(name="f", entry=collect)
 
     assert [item.name for item in flow.stages] == ["collect"]
+    assert isinstance(flow.stages[0], FunctionStage)
 
 
 def test_stage_class_is_instantiated() -> None:
@@ -76,304 +81,403 @@ def test_stage_class_is_instantiated() -> None:
         name = "collect"
         jobs = (Job(lambda ctx: None, name="collect"),)
 
-    flow = Flow(name="f", entry=("collect",), stages=[Collect])
+    flow = Flow(name="f", entry=Collect)
 
     assert isinstance(flow.stages[0], Collect)
 
 
-def test_invalid_on_error_rejected() -> None:
-    class Bad(Stage[dict[str, Any]]):
-        name = "bad"
-        on_error = "explode"  # type: ignore[assignment]
-        jobs = (Job(lambda ctx: None, name="bad"),)
-
-    with pytest.raises(FlowConfigError):
-        Flow(name="f", entry=("bad",), stages=[Bad()])
-
-
-def test_non_positive_timeout_rejected() -> None:
-    class Bad(Stage[dict[str, Any]]):
-        name = "bad"
-        timeout = 0
-        jobs = (Job(lambda ctx: None, name="bad"),)
-
-    with pytest.raises(FlowConfigError):
-        Flow(name="f", entry=("bad",), stages=[Bad()])
-
-
 def test_non_callable_rejected() -> None:
     with pytest.raises(FlowConfigError):
-        Flow(name="f", entry=("a",), stages=[42])  # type: ignore[list-item]
-
-
-# ------------------------------------------------------------- flow definition
+        Flow(name="f", entry=42)  # type: ignore[arg-type]
 
 
 def test_flow_name_must_be_a_string() -> None:
     with pytest.raises(FlowConfigError, match="flow name must be a non-empty string"):
         Flow(  # type: ignore[arg-type]
             name=None,
-            entry=("only",),
-            stages=[stage(name="only")(lambda ctx: None)],
+            entry=stage(name="only")(lambda ctx: None),
         )
 
 
-def test_flow_rejects_non_policy_entries() -> None:
+def test_stages_run_in_declaration_order() -> None:
+    order: list[str] = []
+
+    def make(name: str) -> Any:
+        return stage(name=name)(lambda ctx: None)
+
+    stages = [
+        stage(name="third")(lambda ctx: order.append("third")),
+        stage(name="first")(lambda ctx: order.append("first")),
+        stage(name="second")(lambda ctx: order.append("second")),
+    ]
+    flow = Flow(name="f", entry=link(*stages))
+    engine = flow.build(store=InMemoryStateStore())
+    try:
+        snapshot = engine.run(run_id="ordered")
+    finally:
+        engine.close()
+    assert snapshot.status.value == "succeeded"
+    assert order == ["third", "first", "second"]
+    assert list(snapshot.stages) == ["third", "first", "second"]
+
+
+def test_flow_lookup_helpers() -> None:
+    a = stage(name="a")(lambda ctx: None)
+    b = stage(name="b")(lambda ctx: None)
+    flow = Flow(name="f", entry=link(a, b))
+    assert flow.name == "f"
+    assert flow.stage("b").name == "b"
+    assert flow.index_of("a") == 0
+    assert flow.index_of("b") == 1
+    with pytest.raises(FlowConfigError, match="has no stage 'ghost'"):
+        flow.stage("ghost")
+    with pytest.raises(FlowConfigError, match="has no stage 'ghost'"):
+        flow.index_of("ghost")
+
+
+def test_describe_lists_stages_and_jobs_in_order() -> None:
+    def collect(ctx: Any) -> None:
+        pass
+
+    @job(name="parse_a")
+    def parse_a(ctx: Any) -> None:
+        pass
+
+    @job(name="parse_b")
+    def parse_b(ctx: Any) -> None:
+        pass
+
+    flow = Flow(
+        name="tax",
+        entry=link(
+            stage(name="collect")(collect),
+            Stage(name="parse", jobs=parallel(parse_a, parse_b)),
+        ),
+    )
+    text = flow.describe()
+    assert "flow 'tax' stages=(collect, parse)" in text
+    assert "  collect  jobs=(collect)" in text
+    assert "  parse  jobs=(parse_a, parse_b)" in text
+
+
+def test_flow_rejects_non_policy_policies() -> None:
     with pytest.raises(FlowConfigError, match="policies must be Policy instances"):
         Flow(
             name="f",
-            entry=("only",),
-            stages=[_stage_type("only")],
-            policies=["not-a-policy"],  # type: ignore[list-item]
+            entry=_stage_type("only"),
+            policies=["nope"],  # type: ignore[list-item]
         )
 
 
-def test_flow_keeps_valid_policies() -> None:
-    policy = Policy(key="k", max_concurrency=1)
-    flow = Flow(name="f", entry=("only",), stages=[_stage_type("only")], policies=[policy])
-
+def test_flow_accepts_policies_and_hooks() -> None:
+    policy = Policy(key="g")
+    hooks = Hooks()
+    flow = Flow(name="f", entry=_stage_type("a"), policies=[policy], hooks=hooks)
     assert flow.policies == (policy,)
-    assert flow.name == "f"
+    assert flow.hooks is hooks
 
 
-def test_stage_lookup_and_index() -> None:
-    flow = chain("f", _stage_type("a"), _stage_type("b"))
-
-    assert flow.stage("a").name == "a"
-    assert flow.index_of("b") == 1
-    with pytest.raises(FlowConfigError, match="has no stage 'missing'"):
-        flow.stage("missing")
+def test_flow_hooks_must_be_a_hooks_instance() -> None:
+    with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
+        Flow(name="f", entry=_stage_type("a"), hooks="bad")  # type: ignore[arg-type]
 
 
-def test_flow_reports_ancestors_dependencies_and_descendants() -> None:
-    a = _stage_type("a", next_stages=("b", "c"))
-    b = _stage_type("b", next_stages=("c",))
-    c = _stage_type("c")
-    flow = Flow(name="f", entry=("a",), stages=[a, b, c])
-
-    assert flow.dependencies("c") == ("a", "b")
-    assert flow.ancestors("c") == frozenset({"a", "b"})
-    assert flow.ancestors("a") == frozenset()
-    assert flow.descendants("a") == frozenset({"a", "b", "c"})
-    assert flow.descendants("c") == frozenset({"c"})
+def test_stage_is_frozen_after_flow_construction() -> None:
+    item = _stage_type("a")()
+    Flow(name="f", entry=item)
+    with pytest.raises(FlowConfigError, match="frozen"):
+        item.name = "changed"
 
 
-def test_flow_accepts_a_stage_declared_before_its_predecessor() -> None:
+def test_parallel_group_carries_worker_limit() -> None:
     a = _stage_type("a")
-    b = _stage_type("b", next_stages=("a",))
-    flow = Flow(name="f", entry=("b",), stages=[a, b])
+    b = _stage_type("b")
+    assert parallel(a, b).max_workers is None
+    assert parallel(a, b, max_workers=2).max_workers == 2
+    with pytest.raises(FlowConfigError, match="max_workers must be a positive integer"):
+        parallel(a, b, max_workers=0)
 
-    assert flow.ancestors("a") == frozenset({"b"})
-    assert flow.descendants("b") == frozenset({"a", "b"})
+
+def test_stage_validation_errors() -> None:
+    with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
+        Flow(name="f", entry=_stage_type("a", executor="greenlet"))
+    with pytest.raises(FlowConfigError, match="policies must be a tuple of Policy"):
+        Flow(name="f", entry=_stage_type("a", policies=["bad"]))
+    with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
+        Flow(name="f", entry=_stage_type("a", hooks="bad"))
 
 
-def test_flow_rejects_unknown_self_and_duplicate_next_stages() -> None:
-    with pytest.raises(FlowConfigError, match="unknown next stage 'ghost'"):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", next_stages=("ghost",))])
+def test_job_plan_validation_errors() -> None:
+    good = Job(lambda ctx: None, name="j")
+    with pytest.raises(FlowConfigError, match="requires at least one job"):
+        Flow(name="f", entry=Stage(name="s", jobs=()))
+    with pytest.raises(FlowConfigError, match="Job or JobGroup"):
+        Flow(name="f", entry=Stage(name="s", jobs=(lambda ctx: None,)))
+    from crawlflow.stage import JobGroup
 
-    with pytest.raises(FlowConfigError, match="cannot point to itself"):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", next_stages=("a",))])
+    with pytest.raises(FlowConfigError, match="requires at least one entry"):
+        JobGroup(())
+    with pytest.raises(FlowConfigError, match="parallel groups must contain Job"):
+        Flow(name="f", entry=Stage(name="s", jobs=(JobGroup(("bad",)),)))  # type: ignore[arg-type]
+    with pytest.raises(FlowConfigError, match="job must have a non-empty name"):
+        Flow(name="f", entry=Stage(name="s", jobs=(Job(lambda ctx: None, name=""),)))
+    assert parallel(good).items == (good,)
 
-    with pytest.raises(FlowConfigError, match="lists a next stage twice"):
+
+def test_job_validation_errors() -> None:
+    def fn(ctx: Any) -> None:
+        pass
+
+    with pytest.raises(FlowConfigError, match="duplicate job name"):
         Flow(
             name="f",
-            entry=("a",),
-            stages=[
-                _stage_type("a", next_stages=("b", "b")),
-                _stage_type("b"),
-            ],
+            entry=Stage(
+                name="s",
+                jobs=(Job(fn, name="j"), Job(fn, name="j")),
+            ),
         )
-
-
-def test_flow_rejects_dependency_cycles() -> None:
-    a = _stage_type("a", next_stages=("b",))
-    b = _stage_type("b", next_stages=("a",))
-
-    with pytest.raises(FlowConfigError, match=r"dependency cycle among stages: \['a', 'b'\]"):
-        Flow(name="f", entry=("a",), stages=[a, b])
-
-
-def test_entry_must_name_existing_reachable_roots() -> None:
-    with pytest.raises(FlowConfigError, match="entry must name at least one stage"):
-        Flow(name="f", entry=(), stages=[_stage_type("a")])
-
-    with pytest.raises(FlowConfigError, match="entry names unknown stage 'ghost'"):
-        Flow(name="f", entry=("ghost",), stages=[_stage_type("a")])
-
-    with pytest.raises(FlowConfigError, match="entry lists a stage twice"):
-        Flow(name="f", entry=("a", "a"), stages=[_stage_type("a")])
-
-    with pytest.raises(FlowConfigError, match="must not have predecessors"):
-        Flow(
-            name="f",
-            entry=("b",),
-            stages=[_stage_type("a", next_stages=("b",)), _stage_type("b")],
-        )
-
-
-def test_unused_stages_are_reported() -> None:
-    a = _stage_type("a", next_stages=("b",))
-    b = _stage_type("b")
-    detached = _stage_type("detached")
-    flow = Flow(name="f", entry=("a",), stages=[a, b, detached])
-
-    assert flow.unused == frozenset({"detached"})
-    assert flow.entry == ("a",)
-
-
-def test_next_limit_is_validated_and_turns_into_group_policies() -> None:
-    a = _stage_type("a", next_stages=("b", "c"), next_limit=2)
-    b = _stage_type("b")
-    c = _stage_type("c")
-    flow = Flow(name="f", entry=("a",), stages=[a, b, c])
-
-    [policy_b] = flow.group_policies("b")
-    [policy_c] = flow.group_policies("c")
-    assert policy_b is policy_c
-    assert policy_b.max_concurrency == 2
-    assert policy_b.key == "f:a:next:{run_id}"
-    assert flow.group_policies("a") == ()
-
-    with pytest.raises(FlowConfigError, match="next_limit must be a positive integer"):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", next_stages=("b",), next_limit=0)])
-    with pytest.raises(FlowConfigError, match="next_limit requires next_stages"):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", next_limit=2)])
-
-
-def test_describe_renders_entry_edges_limits_and_unused() -> None:
-    a = _stage_type("a", next_stages=("b", "c"), next_limit=2)
-    b = _stage_type("b", next_stages=("d",))
-    c = _stage_type("c", next_stages=("d",))
-    d = _stage_type("d")
-    detached = _stage_type("detached")
-    flow = Flow(name="tax", entry=("a",), stages=[a, b, c, d, detached])
-
-    text = flow.describe()
-    assert "flow 'tax' entry=('a',)" in text
-    assert "a -> b, c (limit 2/run)" in text
-    assert "<- b, c" in text
-    assert "detached  [unused]" in text
-
-
-# ------------------------------------------------------------ stage validation
-
-
-def test_stage_name_must_be_a_string() -> None:
-    with pytest.raises(FlowConfigError, match="must have a non-empty name"):
-        Flow(name="f", entry=("x",), stages=[_stage_type(None)])
-
-
-def test_stage_timeout_may_be_positive_or_absent() -> None:
-    assert (
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", timeout=1.5)]).stages[0].timeout
-        == 1.5
-    )
-    assert Flow(name="f", entry=("a",), stages=[_stage_type("a")]).stages[0].timeout is None
-
-
-def test_stage_retry_must_be_a_retry_policy() -> None:
+    with pytest.raises(FlowConfigError, match="timeout must be positive"):
+        Flow(name="f", entry=Stage(name="s", jobs=(Job(fn, name="j", timeout=0),)))
     with pytest.raises(FlowConfigError, match="retry must be a RetryPolicy"):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", retry="fast")])
-
-
-def test_stage_next_stages_must_be_a_tuple_of_non_empty_strings() -> None:
-    with pytest.raises(
-        FlowConfigError, match="next_stages must be a tuple of non-empty strings"
-    ):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", next_stages=["b"])])
-    with pytest.raises(
-        FlowConfigError, match="next_stages must be a tuple of non-empty strings"
-    ):
-        Flow(name="f", entry=("a",), stages=[_stage_type("a", next_stages=("",))])
-
-
-def test_stage_policies_must_be_tuples_of_policy_instances() -> None:
-    with pytest.raises(FlowConfigError, match="policies must be a tuple of Policy instances"):
         Flow(
             name="f",
-            entry=("a",),
-            stages=[_stage_type("a", policies=[Policy(key="k")])],
+            entry=Stage(name="s", jobs=(Job(fn, name="j", retry="fast"),)),  # type: ignore[arg-type]
         )
-    with pytest.raises(
-        FlowConfigError, match="sub_run_policies must be a tuple of Policy instances"
-    ):
+    with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
         Flow(
             name="f",
-            entry=("a",),
-            stages=[_stage_type("a", sub_run_policies=("nope",))],
+            entry=Stage(name="s", jobs=(Job(fn, name="j", executor="gpu"),)),
+        )
+    with pytest.raises(FlowConfigError, match="nested process job"):
+        Flow(
+            name="f",
+            entry=Stage(
+                name="s",
+                executor="process",
+                jobs=(Job(fn, name="j", executor="process"),),
+            ),
         )
 
-    policy = Policy(key="k")
-    flow = Flow(
-        name="f",
-        entry=("a",),
-        stages=[_stage_type("a", policies=(policy,), sub_run_policies=(policy,))],
+
+def test_job_validates_at_definition_time() -> None:
+    def fn(ctx: Any) -> None:
+        pass
+
+    assert Job(fn, name="j").executor is None
+    assert Job(fn, name="j", executor="process").executor is Backend.PROCESS
+    with pytest.raises(FlowConfigError, match="job must have a non-empty name"):
+        Job(fn, name="")
+    with pytest.raises(FlowConfigError, match="timeout must be positive"):
+        Job(fn, name="j", timeout=0)
+    with pytest.raises(FlowConfigError, match="retry must be a RetryPolicy"):
+        Job(fn, name="j", retry="fast")  # type: ignore[arg-type]
+    with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
+        Job(fn, name="j", executor="gpu")
+    with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
+        Job(fn, name="j", hooks="bad")  # type: ignore[arg-type]
+    with pytest.raises(FlowConfigError, match="must accept 1 argument"):
+        Job(lambda ctx, extra: None, name="j")  # type: ignore[arg-type, unused-ignore]
+
+
+def test_stage_validates_at_definition_time() -> None:
+    def fn(ctx: Any) -> None:
+        pass
+
+    stage = Stage(name="s", jobs=(Job(fn, name="j"),))
+    assert stage.executor is Backend.THREAD
+    with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
+        Stage(name="s", jobs=(Job(fn, name="j"),), executor="gpu")
+    with pytest.raises(FlowConfigError, match="policies must be a tuple of Policy"):
+        Stage(name="s", jobs=(Job(fn, name="j"),), policies=["bad"])  # type: ignore[arg-type]
+    with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
+        Stage(name="s", jobs=(Job(fn, name="j"),), hooks="bad")  # type: ignore[arg-type]
+
+
+def test_job_on_error_normalization_and_validation() -> None:
+    assert Job(lambda ctx: None, name="j").on_error is OnError.ABORT
+    assert (
+        Job(lambda ctx: None, name="j", on_error="skip").on_error is OnError.SKIP
     )
-    assert flow.stages[0].policies == (policy,)
-    assert flow.stages[0].sub_run_policies == (policy,)
+    with pytest.raises(FlowConfigError, match="invalid on_error"):
+        Job(lambda ctx: None, name="j", on_error="explode")
 
 
-def test_stage_on_error_accepts_the_documented_values() -> None:
-    flow = Flow(name="f", entry=("a",), stages=[_stage_type("a", on_error="skip")])
+def test_hook_arity_and_instance_validation() -> None:
+    bad_stage_hooks = Hooks()
+    bad_stage_hooks.on_start(lambda ctx, extra: None)  # type: ignore[arg-type, unused-ignore]
+    with pytest.raises(FlowConfigError, match="on_start hook must accept 1"):
+        Flow(name="f", entry=_stage_type("a", hooks=bad_stage_hooks))
 
-    assert flow.stages[0].on_error.value == "skip"
+    bad_job_hooks = Hooks()
+    bad_job_hooks.on_error(lambda ctx: None)  # type: ignore[arg-type, unused-ignore]
+
+    with pytest.raises(FlowConfigError, match="on_error hook must accept 2"):
+        Job(lambda ctx: None, name="bad", hooks=bad_job_hooks)
+
+    bad_flow_hooks = Hooks()
+    bad_flow_hooks.on_start(lambda ctx, extra: None)  # type: ignore[arg-type, unused-ignore]
+    with pytest.raises(FlowConfigError, match="on_start hook must accept 1"):
+        Flow(name="f", entry=_stage_type("a"), hooks=bad_flow_hooks)
 
 
-# -------------------------------------------------------------- stage module
+def test_parallel_requires_entries() -> None:
+    with pytest.raises(FlowConfigError, match="requires at least one entry"):
+        parallel()
+    with pytest.raises(FlowConfigError, match="accepts Job instances or stage definitions"):
+        parallel("nope")  # type: ignore[arg-type]
 
 
-def test_retry_policy_rejects_invalid_values() -> None:
+def test_function_stage_and_stage_decorator_defaults() -> None:
+    def fn(ctx: Context[dict[str, Any]]) -> None:
+        pass
+
+    direct = FunctionStage(fn)
+    decorated = stage(name="named", policies=(Policy(key="p"),))(fn)
+    assert direct.name == "fn"
+    assert decorated.name == "named"
+    assert decorated.policies[0].key == "p"
+    flow = Flow(name="f", entry=link(direct, decorated))
+    assert [item.name for item in flow.stages] == ["fn", "named"]
+
+
+def test_retry_policy_validation_errors() -> None:
     with pytest.raises(ValueError, match="max_attempts must be >= 1"):
         RetryPolicy(max_attempts=0)
     with pytest.raises(ValueError, match="backoff must be >= 0"):
-        RetryPolicy(backoff=-0.1)
-
-    assert RetryPolicy(max_attempts=2, backoff=0.5).max_attempts == 2
+        RetryPolicy(backoff=-1.0)
 
 
-def test_stage_requires_at_least_one_job() -> None:
-    class Bare(Stage[dict[str, Any]]):
-        name = "bare"
-
-    with pytest.raises(FlowConfigError, match="requires at least one job"):
-        Flow(name="f", entry=("bare",), stages=[Bare()])
-
-
-def test_function_stage_wraps_a_callable() -> None:
-    calls: list[Any] = []
-
-    def work(ctx: Any) -> str:
-        calls.append(ctx)
-        return "done"
-
-    plain = FunctionStage(work)
-    ctx: Context[dict[str, Any]] = Context(
-        run_id="r1", stage="work", attempt=1, state={}
-    )
-
-    assert plain.name == "work"
-    assert len(plain.jobs) == 1
-    assert plain.jobs[0].name == "work"
-    assert plain.jobs[0].is_async is False
-    assert plain.jobs[0].run(ctx) == "done"
-    assert calls == [ctx]
-
-    @stage(name="explicit")
-    async def async_work(ctx: Any) -> None:
-        return None
-
-    assert isinstance(async_work, FunctionStage)
-    assert async_work.name == "explicit"
-    assert async_work.jobs[0].is_async is True
+def test_job_on_error_must_stay_an_onerror_enum() -> None:
+    item = Stage(name="s", jobs=(Job(lambda ctx: None, name="j"),))
+    item.jobs[0].on_error = "skip"  # type: ignore[assignment]
+    with pytest.raises(FlowConfigError, match="on_error must be OnError"):
+        Flow(name="f", entry=item)
 
 
-def test_flow_builds_an_engine_over_a_store() -> None:
-    store = InMemoryStateStore()
-    flow = Flow(name="f", entry=("only",), stages=[_stage_type("only")])
+def test_next_stages_method_is_rejected() -> None:
+    class First(Stage[dict[str, Any]]):
+        name = "first"
+        jobs = (Job(lambda ctx: None, name="first"),)
 
-    engine = flow.build(store=store)
-    try:
-        assert engine.flow is flow
-        assert engine.store is store
-    finally:
-        engine.close()
+        def next_stages(self) -> tuple[type[Stage[Any]], ...]:
+            return (Second,)
+
+    class Second(Stage[dict[str, Any]]):
+        name = "second"
+        jobs = (Job(lambda ctx: None, name="second"),)
+
+    with pytest.raises(FlowConfigError, match="must be a value, not a method"):
+        Flow(name="f", entry=First())
+
+
+def test_next_stages_staticmethod_is_rejected() -> None:
+    class First(Stage[dict[str, Any]]):
+        name = "first"
+        jobs = (Job(lambda ctx: None, name="first"),)
+        next_stages = staticmethod(lambda: ())
+
+    with pytest.raises(FlowConfigError, match="must be a value, not a method"):
+        Flow(name="f", entry=First())
+
+
+def test_next_stages_accepts_class_and_instance_attributes() -> None:
+    class Tail(Stage[dict[str, Any]]):
+        name = "tail"
+        jobs = (Job(lambda ctx: None, name="tail"),)
+
+    class Head(Stage[dict[str, Any]]):
+        name = "head"
+        jobs = (Job(lambda ctx: None, name="head"),)
+        next_stages = (Tail,)
+
+    flow = Flow(name="f", entry=Head())
+    assert [item.name for item in flow.stages] == ["head", "tail"]
+
+
+def test_next_stages_serial_tuple_keeps_declaration_order() -> None:
+    left = _stage_type("left")()
+    right = _stage_type("right")()
+    entry = _stage_type("entry")()
+    entry.next_stages = (left, right)
+    flow = Flow(name="f", entry=entry)
+    assert [item.name for item in flow.stages] == ["entry", "left", "right"]
+    assert "next=(left, right)" in flow.describe()
+
+
+def test_next_stages_parallel_group_is_flattened_in_order() -> None:
+    left = _stage_type("left")()
+    right = _stage_type("right")()
+    tail = _stage_type("tail")()
+    right.next_stages = (tail,)
+    entry = _stage_type("entry")()
+    entry.next_stages = parallel(left, right, max_workers=2)
+    flow = Flow(name="f", entry=entry)
+    assert [item.name for item in flow.stages] == ["entry", "left", "right", "tail"]
+    assert "parallel[2](left, right)" in flow.describe()
+    assert "right  jobs=(right)  next=(tail)" in flow.describe()
+
+
+def test_describe_renders_unbounded_parallel_group() -> None:
+    left = _stage_type("left")()
+    right = _stage_type("right")()
+    entry = _stage_type("entry")()
+    entry.next_stages = parallel(left, right)
+    flow = Flow(name="f", entry=entry)
+    assert "parallel[all](left, right)" in flow.describe()
+
+
+def test_next_stages_none_and_empty_plan_are_leaves() -> None:
+    only = _stage_type("only")()
+    only.next_stages = None
+    flow = Flow(name="f", entry=only)
+    assert [item.name for item in flow.stages] == ["only"]
+
+    other = _stage_type("other")()
+    other.next_stages = []
+    flow = Flow(name="f", entry=other)
+    assert [item.name for item in flow.stages] == ["other"]
+
+
+def test_next_stages_empty_parallel_group_rejected() -> None:
+    from crawlflow.stage import StageGroup
+
+    with pytest.raises(FlowConfigError, match="requires at least one entry"):
+        StageGroup(())
+
+
+def test_parallel_accepts_stage_entries_and_rejects_mixing() -> None:
+    from crawlflow.stage import StageGroup
+
+    a = _stage_type("a")
+    b = _stage_type("b")
+    group = parallel(a, b)
+    assert isinstance(group, StageGroup)
+    assert group.items == (a, b)
+
+    with pytest.raises(FlowConfigError, match="cannot mix Job and Stage"):
+        parallel(Job(lambda ctx: None, name="j"), a)  # type: ignore[arg-type]
+
+
+def test_stage_chain_cycle_rejected() -> None:
+    a = stage(name="a")(lambda ctx: None)
+    b = stage(name="b")(lambda ctx: None)
+    a.next_stages = (b,)
+    b.next_stages = (a,)
+    with pytest.raises(FlowConfigError, match="cycle"):
+        Flow(name="f", entry=a)
+
+
+def test_parallel_stage_cycle_and_duplicates_rejected() -> None:
+    a = stage(name="a")(lambda ctx: None)
+    b = stage(name="b")(lambda ctx: None)
+    a.next_stages = parallel(b)
+    b.next_stages = a
+    with pytest.raises(FlowConfigError, match="cycle"):
+        Flow(name="f", entry=a)
+
+    left = stage(name="same")(lambda ctx: None)
+    right = stage(name="same")(lambda ctx: None)
+    entry = stage(name="entry")(lambda ctx: None)
+    entry.next_stages = parallel(left, right)
+    with pytest.raises(FlowConfigError, match="duplicate stage name 'same'"):
+        Flow(name="f", entry=entry)

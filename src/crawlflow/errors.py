@@ -43,21 +43,29 @@ class SnapshotConflictError(CrawlflowError):
     """Optimistic concurrency failure: someone else wrote the snapshot first."""
 
 
-class ContractError(CrawlflowError):
-    """A stage violated its declared state contract or branched to an unknown stage.
-
-    Contract errors are programming errors: the engine fails the run without
-    retrying and without applying ``on_error``.
-    """
-
-
 class CommandError(CrawlflowError):
     """A control command is unknown or already completed."""
 
 
 class StageTimeoutError(CrawlflowError):
-    """A stage exceeded its declared timeout."""
+    """A stage or job exceeded its declared timeout."""
 
 
-class SubRunError(CrawlflowError):
-    """A sub-run launched by a stage did not finish successfully."""
+class ProcessExecutionError(CrawlflowError):
+    """A process-backend worker crashed or exited without a result."""
+
+
+class WaitTimeoutError(CrawlflowError):
+    """A ctx.wait call timed out before any matching signal arrived."""
+
+
+class RunSuspended(CrawlflowError):
+    """Internal control flow: a stage suspended on ctx.wait."""
+
+    def __init__(
+        self, name: str, timeout: float | None = None, job: str | None = None
+    ) -> None:
+        super().__init__(f"waiting for signal {name!r}")
+        self.name = name
+        self.timeout = timeout
+        self.job = job

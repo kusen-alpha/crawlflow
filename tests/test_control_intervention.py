@@ -13,7 +13,6 @@ from crawlflow import (
     InMemoryStateStore,
     RunSnapshot,
     RunStatus,
-    RunSummary,
     SnapshotConflictError,
 )
 
@@ -45,25 +44,6 @@ class _ConflictStore(InMemoryStateStore):
         return super().save_snapshot(snapshot=snapshot, expected_version=expected_version)
 
 
-class _VanishedChildStore(InMemoryStateStore):
-    """Lists a child whose row disappeared before the cascade could load it."""
-
-    def children(self, *, run_id: str) -> list[RunSummary]:
-        found = super().children(run_id=run_id)
-        if run_id != "parent":
-            return found
-        ghost = RunSummary(
-            run_id="ghost",
-            flow_name="demo",
-            status=RunStatus.RUNNING,
-            created_at=0.0,
-            updated_at=0.0,
-            error=None,
-            parent_run_id="parent",
-        )
-        return [*found, ghost]
-
-
 def test_pause_then_resume_transitions_and_events(store: Any) -> None:
     store.create_run(snapshot=make_snapshot(run_id="r1", status=RunStatus.RUNNING))
     control = ControlPlane(store=store)
@@ -88,28 +68,6 @@ def test_pause_rejects_non_running_run(store: Any) -> None:
         ControlPlane(store=store).pause(run_id="r1")
 
 
-def test_pause_cascades_to_children(store: Any) -> None:
-    store.create_run(snapshot=make_snapshot(run_id="parent", status=RunStatus.RUNNING))
-    store.create_run(
-        snapshot=make_snapshot(
-            run_id="child", status=RunStatus.RUNNING, parent_run_id="parent"
-        )
-    )
-
-    ControlPlane(store=store).pause(run_id="parent")
-
-    assert store.snapshot(run_id="parent").status is RunStatus.PAUSED
-    assert store.snapshot(run_id="child").status is RunStatus.PAUSED
-    assert store.events(run_id="child")[-1].type is EventType.RUN_PAUSED
-
-
-def test_children_lists_direct_children(store: Any) -> None:
-    store.create_run(snapshot=make_snapshot(run_id="parent"))
-    store.create_run(snapshot=make_snapshot(run_id="kid1", parent_run_id="parent"))
-    store.create_run(snapshot=make_snapshot(run_id="kid2", parent_run_id="parent"))
-
-    children = ControlPlane(store=store).children(run_id="parent")
-    assert sorted(child["run_id"] for child in children) == ["kid1", "kid2"]
 
 
 @pytest.fixture
@@ -171,44 +129,5 @@ def test_transition_gives_up_after_three_conflicts() -> None:
     assert store.events(run_id="r1") == []
 
 
-def test_cascade_skips_children_in_another_status(store: Any) -> None:
-    store.create_run(snapshot=make_snapshot(run_id="parent", status=RunStatus.RUNNING))
-    store.create_run(
-        snapshot=make_snapshot(
-            run_id="done", status=RunStatus.SUCCEEDED, parent_run_id="parent"
-        )
-    )
-
-    ControlPlane(store=store).pause(run_id="parent")
-
-    assert store.snapshot(run_id="parent").status is RunStatus.PAUSED
-    assert store.snapshot(run_id="done").status is RunStatus.SUCCEEDED
-    assert store.events(run_id="done") == []
 
 
-def test_cascade_skips_a_child_that_vanished() -> None:
-    store = _VanishedChildStore()
-    store.create_run(snapshot=make_snapshot(run_id="parent", status=RunStatus.RUNNING))
-
-    ControlPlane(store=store).pause(run_id="parent")
-
-    assert store.snapshot(run_id="parent").status is RunStatus.PAUSED
-    assert store.snapshot(run_id="ghost") is None
-    assert [event.type for event in store.events(run_id="parent")] == [EventType.RUN_PAUSED]
-
-
-def test_cascade_skips_a_child_whose_save_conflicts() -> None:
-    store = _ConflictStore(fail_run_ids=frozenset({"child"}))
-    store.create_run(snapshot=make_snapshot(run_id="parent", status=RunStatus.RUNNING))
-    store.create_run(
-        snapshot=make_snapshot(
-            run_id="child", status=RunStatus.RUNNING, parent_run_id="parent"
-        )
-    )
-
-    ControlPlane(store=store).pause(run_id="parent")
-
-    assert store.snapshot(run_id="parent").status is RunStatus.PAUSED
-    # the child keeps its own state; the cascade never claims it succeeded
-    assert store.snapshot(run_id="child").status is RunStatus.RUNNING
-    assert store.events(run_id="child") == []

@@ -53,9 +53,6 @@ class FakeStore:
     def runs(self, *, status: RunStatus | None = None, limit: int = 50) -> Any:
         return self._record("runs", status=status, limit=limit)
 
-    def children(self, *, run_id: str) -> Any:
-        return self._record("children", run_id=run_id)
-
     def enqueue_command(
         self,
         *,
@@ -118,7 +115,6 @@ def test_event_hooks_delegates_every_store_operation() -> None:
     )
     assert hooks.events(run_id="r1", after_seq=3, limit=4) == ("ok", "events")
     assert hooks.runs(status=RunStatus.FAILED, limit=5) == ("ok", "runs")
-    assert hooks.children(run_id="r1") == ("ok", "children")
     assert hooks.enqueue_command(run_id="r1", stage="s", kind=CommandKind.RETRY) == (
         "ok",
         "enqueue_command",
@@ -144,7 +140,6 @@ def test_event_hooks_delegates_every_store_operation() -> None:
         "save_snapshot",
         "events",
         "runs",
-        "children",
         "enqueue_command",
         "claim_command",
         "renew_command",

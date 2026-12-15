@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any, TypedDict
 
 import pytest
 
-from crawlflow import Context, CrawlflowError, RunStatus, RunSummary
+from crawlflow import Context, CrawlflowError
 
 
-class DemoState(TypedDict, total=False):
+class DemoState(TypedDict):
     cookies: str
     count: int
 
@@ -53,41 +53,32 @@ class _RecordingServices:
     def __init__(self) -> None:
         self.checkpoints = 0
         self.acquired: list[str] = []
-        self.spawned: list[dict[str, Any]] = []
-        self.joined: list[tuple[list[str], float | None]] = []
+        self.emitted: list[tuple[str, dict[str, Any]]] = []
+        self.waits: list[tuple[str, float | None, str | None]] = []
 
     def checkpoint(self) -> None:
         self.checkpoints += 1
 
-    def acquire(self, key: str, factory: Callable[[], Any]) -> Any:
+    def acquire(
+        self,
+        key: str,
+        factory: Callable[[], Any],
+        dispose: Callable[[Any], Any] | None = None,
+    ) -> Any:
         self.acquired.append(key)
         return factory()
 
-    def spawn(
-        self,
-        *,
-        flow: str,
-        state: dict[str, Any] | None = None,
-        run_id: str | None = None,
-    ) -> str:
-        self.spawned.append({"flow": flow, "state": state, "run_id": run_id})
-        return run_id if run_id is not None else "generated-child"
+    def on_cleanup(self, fn: Callable[[], Any]) -> None:
+        pass
 
-    def join(
-        self, run_ids: Sequence[str], *, timeout: float | None = None
-    ) -> list[RunSummary]:
-        self.joined.append((list(run_ids), timeout))
-        return [
-            RunSummary(
-                run_id=run_id,
-                flow_name="child",
-                status=RunStatus.SUCCEEDED,
-                created_at=0.0,
-                updated_at=0.0,
-                error=None,
-            )
-            for run_id in run_ids
-        ]
+    def emit(self, name: str, data: dict[str, Any]) -> None:
+        self.emitted.append((name, data))
+
+    def wait(
+        self, name: str, timeout: float | None = None, *, job: str | None = None
+    ) -> Any:
+        self.waits.append((name, timeout, job))
+        return None
 
 
 def test_context_without_services_refuses_engine_only_operations() -> None:
@@ -97,10 +88,12 @@ def test_context_without_services_refuses_engine_only_operations() -> None:
 
     with pytest.raises(CrawlflowError, match="cannot acquire runtime resources"):
         ctx.acquire("session", object)
-    with pytest.raises(CrawlflowError, match="cannot spawn sub-runs"):
-        ctx.spawn(flow="child")
-    with pytest.raises(CrawlflowError, match="cannot join sub-runs"):
-        ctx.join(["c1"])
+    with pytest.raises(CrawlflowError, match="cannot wait for signals"):
+        ctx.wait("approve")
+    with pytest.raises(CrawlflowError, match="cannot emit events"):
+        ctx.emit("done", {"n": 1})
+    with pytest.raises(CrawlflowError, match="cannot register cleanup"):
+        ctx.on_cleanup(lambda: None)
 
     # a checkpoint without an engine has nothing to observe, so it is a no-op
     assert ctx.checkpoint() is None
@@ -119,13 +112,9 @@ def test_context_delegates_to_the_engine_services() -> None:
     ctx.checkpoint()
     assert services.checkpoints == 1
 
-    assert ctx.spawn(flow="child", state={"i": 1}) == "generated-child"
-    assert ctx.spawn(flow="child", state={"i": 2}, run_id="c2") == "c2"
-    assert services.spawned == [
-        {"flow": "child", "state": {"i": 1}, "run_id": None},
-        {"flow": "child", "state": {"i": 2}, "run_id": "c2"},
-    ]
+    ctx.emit("progress", {"n": 1})
+    assert services.emitted == [("progress", {"n": 1})]
 
-    summaries = ctx.join(["c1", "c2"], timeout=1.5)
-    assert [summary.run_id for summary in summaries] == ["c1", "c2"]
-    assert services.joined == [(["c1", "c2"], 1.5)]
+    ctx.job = "work"
+    ctx.wait("approve", timeout=2.5)
+    assert services.waits == [("approve", 2.5, "work")]

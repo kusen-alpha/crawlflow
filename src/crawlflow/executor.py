@@ -1,7 +1,7 @@
 """Shared thread pool and per-run stop notifications.
 
-Every engine in an ``App`` submits its work here, so DAG branches, sub-runs
-and different flows compete for the same bounded worker pool.
+Every engine in an ``App`` submits its work here, so stages from different
+flows compete for the same bounded worker pool.
 """
 
 from __future__ import annotations
@@ -10,24 +10,25 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 
 from .coordinator import Coordinator
+from .process_backend import ProcessPool, ProcessRequest, ProcessResult
 
 _POLL = 0.05
 
 
 class Executor:
-    """A fixed-size pool plus run-stop events.
-
-    The pool size is a hard bound. A parent stage blocked in ``ctx.join`` holds
-    one worker while its sub-runs queue for the rest. The engine therefore
-    refuses a join when every other worker is already waiting in one, and
-    ``ctx.join(timeout=...)`` bounds the wait. Keep simultaneous joins below
-    ``max_workers``; there is no automatic pool growth.
-    """
+    """A fixed-size pool plus run-stop events."""
 
     def __init__(
-        self, *, max_workers: int = 8, coordinator: Coordinator | None = None
+        self,
+        *,
+        max_workers: int = 8,
+        coordinator: Coordinator | None = None,
+        process_workers: int = 1,
+        max_tasks_per_child: int | None = None,
+        cancel_grace: float = 5.0,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
@@ -36,29 +37,29 @@ class Executor:
             max_workers=max_workers, thread_name_prefix="crawlflow"
         )
         self.coordinator = coordinator if coordinator is not None else Coordinator()
+        self._process_pool = ProcessPool(
+            max_workers=process_workers,
+            max_tasks_per_child=max_tasks_per_child,
+            cancel_grace=cancel_grace,
+        )
         self._stops: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
-        self._join_lock = threading.Lock()
-        self._join_waiters = 0
 
     @property
     def max_workers(self) -> int:
         return self._max_workers
 
-    def begin_join(self) -> bool:
-        """Reserve a join slot; refuse when no worker would be left to run children."""
-        with self._join_lock:
-            if self._join_waiters >= self._max_workers - 1:
-                return False
-            self._join_waiters += 1
-            return True
-
-    def end_join(self) -> None:
-        with self._join_lock:
-            self._join_waiters = max(0, self._join_waiters - 1)
-
     def submit(self, fn: Callable[[], None]) -> Future[None]:
         return self._pool.submit(fn)
+
+    def run_process(
+        self,
+        request: ProcessRequest,
+        *,
+        timeout: float | None,
+        status: Callable[[], Any] | None = None,
+    ) -> ProcessResult:
+        return self._process_pool.run(request, timeout=timeout, status=status)
 
     def reset(self, run_id: str) -> None:
         """Arm a fresh stop event, so an earlier completion is not misread."""
@@ -102,3 +103,4 @@ class Executor:
 
     def shutdown(self, *, wait: bool = True) -> None:
         self._pool.shutdown(wait=wait)
+        self._process_pool.shutdown(wait=wait)

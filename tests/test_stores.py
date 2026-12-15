@@ -271,18 +271,6 @@ def test_command_lease_must_be_positive(kind: str, tmp_path: Any) -> None:
             SQLiteStateStore(str(tmp_path / "runs.db"), command_lease=0)
 
 
-def test_children_lists_direct_children(store: Any) -> None:
-    store.create_run(snapshot=make_snapshot(run_id="parent"))
-    store.create_run(snapshot=make_snapshot(run_id="kid-b", parent_run_id="parent"))
-    store.create_run(snapshot=make_snapshot(run_id="kid-a", parent_run_id="parent"))
-    store.create_run(snapshot=make_snapshot(run_id="other"))
-
-    children = store.children(run_id="parent")
-    assert [child.run_id for child in children] == ["kid-b", "kid-a"]
-    assert all(child.parent_run_id == "parent" for child in children)
-    assert store.children(run_id="other") == []
-
-
 def test_snapshot_of_unknown_run_is_none(store: Any) -> None:
     assert store.snapshot(run_id="missing") is None
     assert store.snapshot(run_id="missing", include_state=False) is None
@@ -308,7 +296,7 @@ def test_save_snapshot_persists_changed_state_and_stages(store: Any) -> None:
 
     created.state["n"] = 2
     created.stages["parse"].status = StageStatus.SUCCEEDED
-    created.stages["parse"].attempts = 1
+    created.stages["parse"].visits = 1
     created.stages["parse"].visits = 1
     created.stages["parse"].finished_at = 3.0
     assert store.save_snapshot(snapshot=created, expected_version=1) == 2
@@ -317,7 +305,7 @@ def test_save_snapshot_persists_changed_state_and_stages(store: Any) -> None:
     assert loaded is not None
     assert loaded.state == {"n": 2}
     assert loaded.stages["parse"].status is StageStatus.SUCCEEDED
-    assert loaded.stages["parse"].attempts == 1
+    assert loaded.stages["parse"].visits == 1
     assert loaded.stages["parse"].visits == 1
     assert loaded.stages["parse"].finished_at == 3.0
     assert loaded.stages["collect"].status is StageStatus.PENDING

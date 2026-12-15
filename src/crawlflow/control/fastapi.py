@@ -2,10 +2,11 @@
 
 from collections.abc import Sequence
 from enum import Enum
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 from ..errors import FlowConfigError, RunExistsError, StateSerializationError
 from .core import ControlError, ControlPlane
+from .ui import ui_html
 
 
 def build_router(
@@ -13,7 +14,7 @@ def build_router(
 ) -> Any:
     """Build an ``APIRouter``. Requires the ``crawlflow[fastapi]`` extra."""
     try:
-        from fastapi import APIRouter, HTTPException
+        from fastapi import APIRouter, HTTPException, Query
         from pydantic import BaseModel
     except ImportError as error:
         raise RuntimeError(
@@ -31,9 +32,24 @@ def build_router(
         return HTTPException(status_code=error.status_code, detail=str(error))
 
     @router.get("")
-    def list_runs(status: str | None = None, limit: int = 50) -> Any:
+    def list_runs(
+        status: str | None = None,
+        label: Annotated[list[str] | None, Query()] = None,
+        limit: int = 50,
+    ) -> Any:
+        labels: dict[str, str] | None = None
+        if label:
+            labels = {}
+            for item in label:
+                key, sep, value = item.partition(":")
+                if not sep or not key:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="label filter must use 'key:value'",
+                    )
+                labels[key] = value
         try:
-            return control.runs(status=status, limit=limit)
+            return control.runs(status=status, labels=labels, limit=limit)
         except ControlError as error:
             raise error_response(error) from error
 
@@ -48,13 +64,6 @@ def build_router(
     def run_stages(run_id: str) -> Any:
         try:
             return control.stages(run_id=run_id)
-        except ControlError as error:
-            raise error_response(error) from error
-
-    @router.get("/{run_id}/children")
-    def run_children(run_id: str) -> Any:
-        try:
-            return control.children(run_id=run_id)
         except ControlError as error:
             raise error_response(error) from error
 
@@ -107,8 +116,33 @@ def build_router(
     return router
 
 
-def build_app_router(*, app: Any, prefix: str = "/runs") -> Any:
-    """Extend the control routes with flow listing and run start."""
+def build_ui_router(*, prefix: str = "/ui", api_prefix: str = "/runs") -> Any:
+    """Build the minimal built-in control console router. Requires FastAPI."""
+    try:
+        from fastapi import APIRouter
+        from fastapi.responses import HTMLResponse
+    except ImportError as error:
+        raise RuntimeError(
+            "crawlflow control console requires the 'fastapi' extra: "
+            "pip install 'crawlflow[fastapi]'"
+        ) from error
+
+    router = APIRouter(prefix=prefix, include_in_schema=False)
+
+    @router.get("", response_class=HTMLResponse)
+    def control_console() -> str:
+        return ui_html(api_prefix=api_prefix)
+
+    return router
+
+
+def build_app_router(
+    *,
+    app: Any,
+    prefix: str = "/runs",
+    ui_prefix: str | None = "/ui",
+) -> Any:
+    """Extend the control routes with flow listing, run start and the console."""
     try:
         from fastapi import APIRouter, HTTPException
         from pydantic import BaseModel, Field
@@ -124,9 +158,20 @@ def build_app_router(*, app: Any, prefix: str = "/runs") -> Any:
         flow: str
         run_id: str | None = None
         state: dict[str, Any] = Field(default_factory=dict)
+        labels: dict[str, str] | None = None
+        priority: int = 0
+        delay: float = 0.0
+
+    class SignalBody(BaseModel):
+        payload: Any = None
 
     api = APIRouter()
     api.include_router(build_router(control=app.control, prefix=prefix))
+    if ui_prefix is not None:
+        api.include_router(build_ui_router(prefix=ui_prefix, api_prefix=prefix))
+
+    def error_response(error: ControlError) -> HTTPException:
+        return HTTPException(status_code=error.status_code, detail=str(error))
 
     @api.get("/flows")
     def list_flows() -> dict[str, list[str]]:
@@ -136,14 +181,34 @@ def build_app_router(*, app: Any, prefix: str = "/runs") -> Any:
     def start_run(body: StartRun) -> Any:
         try:
             snapshot = app.start(
-                flow=body.flow, run_id=body.run_id, state=dict(body.state)
+                flow=body.flow,
+                run_id=body.run_id,
+                state=dict(body.state),
+                labels=body.labels,
+                priority=body.priority,
+                delay=body.delay,
             )
         except FlowConfigError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         except StateSerializationError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         except (RunExistsError, RuntimeError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         return cast(dict[str, Any], app.control.run(run_id=snapshot.run_id))
+
+    @api.post(prefix + "/{run_id}/signals/{name}", status_code=202)
+    def signal_run(
+        run_id: str, name: str, body: SignalBody | None = None
+    ) -> Any:
+        try:
+            return app.control.signal(
+                run_id=run_id,
+                name=name,
+                payload=body.payload if body is not None else None,
+            )
+        except ControlError as error:
+            raise error_response(error) from error
 
     return api

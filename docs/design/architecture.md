@@ -1,6 +1,6 @@
 # 整体架构
 
-## 组件
+## 组件与模块
 
 ```mermaid
 flowchart TB
@@ -12,56 +12,101 @@ flowchart TB
         AP["start / resume / router"]
         RG[FlowRegistry]
         PL["worker 线程（run_worker）"]
+        SCH["调度/回收线程（准入·延迟·超时·回收）"]
         HK[EventHooks 包装]
         CP[ControlPlane]
-        EX[Executor 固定线程池 + Coordinator]
+        EX[Executor 线程池 + 进程池 + Coordinator]
     end
     subgraph Core[Engine]
-        AD["DAG 调度（_advance）"]
+        AD["Stage 计划调度（_advance）"]
         TK["Stage 任务（_execute_stage）"]
         JP["Job 计划（串行 / parallel 组）"]
-        RT["Job·Stage 重试·超时·契约校验"]
-        SR["子 Run：spawn / join"]
-        RU["runtime 作用域（acquire）"]
+        RT["Job 重试·超时·on_error"]
+        RU["runtime 作用域（acquire + dispose/on_cleanup）"]
+        WT["wait / signal 挂起与邮箱"]
         LC["Hooks：Flow / Stage / Job"]
+        EM["ctx.emit 自定义事件 / log_context"]
     end
-    Q[["指令队列<br/>start / retry"]]
-    S[("StateStore<br/>runs · run_stages · events · commands · run_leases")]
+    subgraph Proc[process_backend]
+        PP["spawn ProcessPool + IPC"]
+        CH["子进程 Engine + 局部 runtime"]
+    end
+    Q[["指令队列<br/>start / retry（due_at · priority）"]]
+    S[("StateStore<br/>runs · run_stages · events · commands · run_leases · run_signals")]
     A --> AP
     A -->|engine.run / resume| AD
     H --> CP
     H --> AP
     AP --> RG
     AP -->|create + start| Q
-    CP -->|查询| HK
+    CP -->|查询 / signal| HK
     CP -->|状态转移 / retry 指令| Q
     PL -->|claim + 续约| Q
     PL -->|engine.resume| AD
+    SCH -->|try_admit / expire_wait / 回收| S
+    SCH --> Q
     RG --> EX
     AD -->|submit| EX
     AD --> TK
     TK --> JP
-    JP --> RT
-    TK --> SR
+    TK --> RT
     TK --> RU
+    TK --> WT
+    TK --> EM
     TK -->|快照·事件| HK
     AD -->|Flow 钩子| LC
     TK -->|Stage / Job 钩子| LC
-    SR -->|create child / execute / wait| EX
+    TK -->|process Stage/Job| PP
+    PP --> CH
     HK --> S
     Q --> S
 ```
 
-- **App** 统一装配：一个 `EventHooks` 包装器、一个 `FlowRegistry`、一个 `ControlPlane`、固定大小的 `Executor`
-  与若干 worker 线程。`start`/`resume` 只创建记录并写指令，`router` 暴露控制面与启动入口。
-- **Engine** 推进 Run：驱动前先 `claim_run` 取得运行租约并启动心跳续约，停止时释放；`_advance` 每次扫描
-  DAG 中依赖已满足的 `pending` Stage，全部提交到执行器；最后一个完成的任务再次调用 `_advance`，形成
-  事件驱动推进。没有常驻调度线程。每次 Job 调用与 Stage 尝试在落盘、事件之后分发生命周期钩子。
-- **Executor** 是固定大小线程池，同时承载 Stage 任务与子 Run；持有进程内 `Coordinator`，并以
-  `begin_join`/`end_join` 守卫并发 `join` 数量。
-- **StateStore** 是唯一事实源：快照、Stage 记录、事件时间线、指令队列。
-- **ControlPlane** 只读写存储，从不调用 Engine。
-- **worker** 认领指令 → `engine.resume` → 续约 → 写回结果。
+模块对应：
+
+| 模块 | 职责 |
+| --- | --- |
+| `crawlflow/app.py` | `App` 装配：注册表、worker、调度/回收、控制面、可选 UI |
+| `crawlflow/flow.py` | `Flow` 定义与 Stage 计划编译（元组串行 / `parallel` 组并行）、构造期静态校验、`describe()`、`build()` |
+| `crawlflow/stage.py` | `Stage` / `FunctionStage` / `Job` / `Group`（`JobGroup` / `StageGroup`）/ `RetryPolicy` / `OnError` / `Backend` / `Hooks` 与装饰器、类内绑定、定义期校验 |
+| `crawlflow/engine.py` | 驱动运行、Stage 计划调度、Job 计划、重试/失败、wait/signal、运行租约与作用域 |
+| `crawlflow/context.py` | 双区 `Context` 与 `RunServices` 协议 |
+| `crawlflow/executor.py` | 固定线程池、进程池入口、运行停止通知 |
+| `crawlflow/process_backend.py` | spawn 进程池、IPC 协议、子进程侧 Engine 执行（`_ChildFlow` 最小 Flow 视图） |
+| `crawlflow/coordinator.py` | 进程内 `Policy` / `Coordinator` 限速、并发与互斥 |
+| `crawlflow/state.py` | 状态模型、事件/指令/快照记录、`StateStore` 协议与序列化辅助 |
+| `crawlflow/stores/` | `InMemoryStateStore` 与 `SQLiteStateStore`（WAL） |
+| `crawlflow/control/core.py` | 框架无关的 `ControlPlane` 与 `ControlError` / `NotFoundError` / `ConflictError` |
+| `crawlflow/control/fastapi.py`、`ui.py` | FastAPI 薄适配与 `/ui` 单文件控制台 |
+| `crawlflow/hooks.py` | `EventHooks` 事件观察包装器 |
+| `crawlflow/registry.py` | 多 Flow 注册与引擎缓存（`defer_retries`） |
+| `crawlflow/worker.py` | 指令认领、续约、完成与 `run_worker` 循环 |
+| `crawlflow/log_context.py` | `ContextVar` 日志上下文与 `LogContextFilter` |
+| `crawlflow/errors.py` | 异常层次（控制面错误定义在 `control/core.py`） |
+
+- **App** 统一装配：一个 `EventHooks` 包装器、一个 `FlowRegistry`、一个 `ControlPlane`、固定大小的
+  `Executor`（线程池 + process 池）、若干 worker 线程与一个调度/回收线程。`start`/`resume`/`retry` 只
+  创建记录并写指令，`router` 暴露控制面与启动入口。调度线程周期性回收无主 `running`（跳过有 pending
+  指令者）、按优先级/FIFO 把到期 `queued` 提升为 `running`、过期 `waiting` 等待（无信号时唤醒超时）。
+- **Engine** 推进 Run：驱动前先 `claim_run` 取得运行租约并启动心跳续约，停止时释放；`_advance` 按
+  编译后的 Stage 计划计算就绪 Stage 并提交执行器（并行组按组自身的 `max_workers` 限额），Stage 任务
+  结束时再次调用 `_advance`，形成事件驱动推进；无就绪/在途任务但存在未过期等待时 Run 转 `waiting` 并
+  退出驱动。thread 后端 Run 作用域跨 `pause`/`waiting` 保留，终态/取消/`engine.close()` 时 LIFO 清理。
+- **Executor** 是固定大小线程池 + 可控 spawn 进程池，同时承载 Stage 任务、Job 计划线程与 process 任务；
+  持有进程内 `Coordinator`。0.7 没有 join 线程预留。
+- **process_backend**：父 Engine 准备 Stage/Job 与快照，子进程内复用 Engine 执行一次已准备的 Stage
+  attempt 或 Job 调用，并持有局部 runtime 与内存 store；通过 IPC 回传事件、Job 摘要、state 差分、
+  等待/确认与退出原因；父进程独占所有持久化、CAS、租约与终态事件。子进程超时 hard-kill，取消宽限后
+  强杀，崩溃转 `ProcessExecutionError`。子进程使用最小 `_ChildFlow` 视图（仅 `name` / `stages` /
+  `policies` / `hooks` / `stage()`）。
+- **StateStore** 是唯一事实源：快照（含 `labels`/`priority`/`waits`）、Stage/Job 记录、事件时间线、
+  指令队列（`due_at`/`priority`）、运行租约与信号邮箱。
+- **ControlPlane** 只读写存储，从不调用 Engine；`signal` 写入邮箱并在命中 `waiting` 时按准入唤醒。
+  FastAPI 适配器另在 `/ui` 提供单文件最小控制台，页面只调用控制面 HTTP 接口。
+- **worker** 认领指令（只领取到期且 Run 为 `running` 的 `pending` 指令）→ `engine.resume` → 续约 →
+  写回结果。
+- **log_context** 用 `ContextVar` 把 `run_id/stage/job/attempt` 传播到线程池、Job 线程、async 任务与
+  process 子进程；`LogContextFilter` 将字段附加到 `LogRecord`。
 
 ## 一次运行
 
@@ -73,25 +118,25 @@ sequenceDiagram
     participant Eng as Engine
     participant Pool as Executor
     App->>Eng: create(run_id, initial_state)
-    Eng->>Store: create_run（status=running, 全部 Stage pending）
-    Eng->>Store: append_event(run_started)
-    App->>Store: enqueue_command(kind=start)
+    Eng->>Store: create_run（status=running/queued，全部 Stage pending）
+    Eng->>Store: append_event(run_started / run_queued)
+    App->>Store: enqueue_command(kind=start, due_at?, priority)
     W->>Store: claim_command + 启动续约心跳
     W->>Eng: resume(run_id)
     Eng->>Store: claim_run（运行租约）+ 心跳续约
-    Eng->>Pool: submit 就绪 Stage（可多条并行）
-    loop 每个 Stage 任务
-        Eng->>Store: 置 running + stage_started（初始化 Job 摘要）
-        Eng->>Eng: 按序执行 Job 计划（parallel 组受 concurrency 约束）
-        Eng->>Store: job_started / job_finished / job_failed（每个 Job）
+    Eng->>Pool: submit 计划中首个就绪 Stage（并行组按限额）
+    loop 推进 Stage 计划
+        Eng->>Store: visits+1 + stage_started（初始化 Job 摘要）
+        Eng->>Eng: 按序执行 Job 计划（parallel 组受 max_workers 约束）
+        Eng->>Store: job_started / job_retry_scheduled / job_finished / job_failed
         alt 成功
-            Eng->>Store: 提交 state + stage_succeeded
-        else Job 返回 Stage 名
-            Eng->>Store: 目标及下游重置 pending
-        else 失败
-            Eng->>Store: stage_failed / stage_skipped（保留 partial_state）
+            Eng->>Store: 提交 working state 差异 + stage_succeeded
+        else Job abort 失败
+            Eng->>Store: stage_failed（保留 partial_state，不合并 working state）
+        else ctx.wait 无信号
+            Eng->>Store: Stage 回 pending + WaitRecord，Run 转 waiting
         end
-        Eng->>Eng: 任务结束再次 _advance
+        Eng->>Eng: 任务结束再次 _advance（计算下一个就绪 Stage / 并行组名额）
     end
     Eng->>Store: 无 pending 且无在途 → _finalize（run_succeeded / run_failed）
     Eng->>Store: release_run（释放租约）
@@ -101,43 +146,66 @@ sequenceDiagram
 嵌入式用法可直接 `engine.run(...)`（等于 `create` + 驱动）；`App.start` 只创建记录并入队，执行在 worker
 线程中异步完成。
 
-## 概念边界：Run 与执行实例
+## 概念边界：四层模型与执行实例
 
-`Run` 只表示**一条 Flow 的一次执行**（`run_id` / `RunSnapshot`）。Flow / Stage / Job 是定义层；
-Stage attempt 与 Job invocation 是执行实例，只存在于快照（`StageSnapshot.attempts` /
-`JobSnapshot.attempts`），不是公开的第四层。Stage 内的“一个或多个任务”由 `jobs` / `parallel` 表达，
-不引入 Stage 级 Run；需要按条目展开完整流程时使用子 Run。详见 [D27](decisions.md#d27-不新增-stage-级-run-层05-边界)。
+- 定义层四层：`App`（宿主装配）→ `Flow`（Stage 计划树）→ `Stage`（Job 计划）→ `Job`（真实执行）。
+- `Run` 只表示**一条 Flow 的一次执行**（`run_id` / `RunSnapshot`）；Stage 的进入记录在
+  `StageSnapshot.visits`，Job 的调用记录在 `JobSnapshot.attempts`，不是公开的第五层。
+- Run 之间互相独立：没有父子关系、没有 `parent_run_id`、没有跨 Run 控制级联（0.7 已移除子 Run）。
+- Stage 内需要多个任务时用有序 `jobs` 与 `parallel(...)` 表达；需要多条流程协作时由宿主创建多个 Run。
+  详见 [关键决策](decisions.md)。
 
-## DAG 调度
+## Stage 计划调度与 Job 计划
 
-- `_advance` 在锁内读取快照，选出所有 `pending` 且 `dependencies_met`（上游均为 `succeeded`/`skipped`）且
-  未在途的 Stage，逐个提交执行器。
+- `next_stages` 在 `Flow` 构造期被编译成计划树：元组后继按声明顺序串行，`parallel(...)` 组并发（上限
+  由组自身的 `max_workers` 决定，`None` 表示同时启动全部成员）；组内分支各自展开自己的后继，整组完成后
+  才进入该组的后续计划。
+- `_advance` 在锁内读取快照：存在 `failed` Stage 且无在途任务时收尾为 `failed`；否则沿计划计算就绪
+  Stage——前驱已 `succeeded` 或属于已完成串行前缀、自身为 `pending` 且未在途；并行组按
+  组自身的 `max_workers`（`None` 不限）扣除在飞分支后给出名额。若就绪 Stage 有未过期 `WaitRecord`，Run 转
+  `waiting`（`run_waiting`）并退出驱动，不占 worker；没有就绪/在途任务时 `_finalize`：有 `failed` 判
+  `failed`，否则 `succeeded`。
+- 同一串行后缀一次只启动一个 Stage；并行组内可同时运行多个 Stage。某 Stage 失败后不再启动任何新
+  Stage（包括其他分支），在飞兄弟跑完后 Run 收尾为 `failed`；未启动的 Stage 保持 `pending`。
 - 同一 Stage 用 token 标记在途；任务结束后校验 token 才移除，防止 `resume` 重排后旧任务误删新记录。
-- 依赖满足即并行：入口 Stage 与所有上游均已完成（`succeeded`/`skipped`）的 Stage 同时提交；
-  前向边 `next_stages` 在构建期反解为 `_successors` 与 `_deps`。
-- 全部 Stage 结束且无在途任务时，`_finalize` 决定终态：有 `failed` → `failed`；有非 `failed` 且未完成的
-  Stage（依赖不可满足）→ `failed`；否则 `succeeded`。
-- `resume` 与并行任务共用同一 `_RunState`；若运行作用域被重建，旧任务检测到自身不再注册即放弃调度，
-  避免双份提交。
+- `resume` 与任务共用同一 `_RunState`；若运行作用域被重建，旧任务检测到自身不再注册即放弃调度，避免
+  双份提交。
+- 每个 Stage 每次进入（visit）只执行一次 Job 计划，无 Stage 级重试循环、无环回、无条件跳转。
+- App 驱动的 `RetryPolicy.backoff > 0` 不占住驱动线程：Stage 回 `pending`、Run 转 `queued`，持久化
+  `JobSnapshot.retry_at` / `retry_attempt`，入队带 `due_at`/`priority` 的 `START`；调度线程到期后再准入。
+  直接 `Engine.run` 保留阻塞 `sleep(backoff)`。
 
-## 失败与环回
+Job 计划：
 
-- 失败 Stage 不重排，下游保持 `pending`；同批并行分支继续跑完，最后整轮判 `failed`。
-- `on_error="skip"`：只把出错 Stage 置 `skipped`，下游照常推进。
-- 任一 Job 返回已声明 Stage 名 = 环回：目标及传递下游重置 `pending`，中间 Stage 也会重跑；一次尝试中
-  多个名字或未知名字抛 `ContractError`（不重试、不跳过，直接 `failed`）。
+- Stage 开始时以快照 `state` 叠加 `partial_state`（若存在）为工作副本；同一 `parallel` 组内每个 Job 再从
+  工作副本深拷贝出发，成功后按“变化的键”合并，合并与写键归属检查在 Stage 锁内完成。
+- 组内并发数 = `min(max_workers, 待运行 Job 数)`（`max_workers=None` 时即待运行 Job 数）；`max_workers=1`
+  时串行，`parallel` 组使用 Stage 私有线程，不占执行器 worker。只有状态不是 `succeeded` 的 Job 会被调度
+  （恢复/重试跳过已成功 Job）。
+- Job 失败按 `RetryPolicy` 重试：`attempts` 累计调用次数，`JobSnapshot.retry_at`/`retry_attempt` 记录
+  非阻塞延迟重试进度；重试耗尽后按 `on_error` 处理：
+  - `abort`（默认）：当前并行组内已启动的 Job 跑完、未启动的不再启动，后续 Job 组不再启动，Stage 失败并保留
+    `partial_state`；Stage 的 working state 差异不提交到 `run.state`。
+  - `skip`：`JobSnapshot` 记录 `failed` 与错误，后续 Job / 组 / Stage 继续，Stage 仍可 `succeeded`。
+- 同一并行组两个 Job 写同一键按提交顺序合并（last-writer-wins），不抛错；串行步骤之间允许覆盖与删除键。
+- Job 的 `timeout` 是单 Job 单次尝试超时：同步超时在守护线程中计时，异步超时用 `asyncio.wait_for`，
+  超时抛 `StageTimeoutError`（历史名称），按 Job 失败进入重试/`on_error` 路径。
+- Stage 成功时把 working state 相对原状态的差异提交回快照并清空 `partial_state`；失败/中断/等待/延迟
+  退避时保存 `partial_state` 供 Job 级续跑，失败 Stage 的 working 差异不进入已提交 `run.state`（只合并
+  `on_error` 钩子写入的错误变更）。
 
-## Job 计划执行
+## 失败语义
 
-- Stage 开始时以快照 `state` 的深拷贝为工作副本；同一 `parallel` 组内每个 Job 再从工作副本深拷贝出发，
-  成功后按“变化的键”合并，合并与写键归属检查在 Stage 锁内完成。
-- 组内并发数 = `min(concurrency, 待运行 Job 数)`；`concurrency=1` 时串行，`parallel` 组使用 Stage 私有
-  线程，不占执行器 worker。
-- 必需 Job 失败：当前组已派发的 Job 跑完，后续组不再启动，Stage 失败；`required=False` 的失败只写
-  Job 摘要。
-- 同一并行组两个 Job 写同一键 → `ContractError`（不重试）；串行步骤之间允许覆盖。
-- Stage 的 `timeout` 是本次尝试的共享截止时间，每个 Job 实际超时 = `min(job.timeout, 剩余)`。
-- `partial_state` 在失败/中断时保存工作副本，`retry_unfinished=True` 时重试/恢复跳过已成功 Job。
+- Stage 失败（任一 `on_error="abort"` 的 Job 在重试耗尽后失败，或 Stage/Job 钩子在执行链中抛错）：
+  Stage 置 `failed`，不再启动任何新 Stage，未启动者保持 `pending`，Event 目录记录 `stage_failed`；
+  无在途任务时 Run 收尾为 `failed`（`run_failed` 带错误信息）。
+- `on_error="skip"` 的 Job 失败只写 Job 摘要与 `job_failed` 事件，不终止 Stage；多个 Job 中只要没有
+  `abort` 失败，Stage 仍为 `succeeded`。
+- 控制面 `retry` 只允许 `failed` Stage，只重置该 Stage 自身；更早的 Stage 已成功并保留 visits/state，
+  未启动的 Stage 仍是 `pending`，恢复后按计划继续。`mode="unfinished"`（默认）保留已成功
+  Job 与 `partial_state`；`mode="all"` 清空 Job 摘要与 `partial_state` 整段重跑。
+- Flow 钩子失败：`on_start` 使 Run 不执行任何 Stage 直接 `failed`；`on_end` 失败把 `succeeded` 改为
+  `failed` 并走 Flow `on_error`。
 
 ## 生命周期钩子
 
@@ -146,16 +214,62 @@ Stage attempt 与 Job invocation 是执行实例，只存在于快照（`StageSn
   校验签名并只冻结 Stage 属性。
 - **统一执行链**：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件。`*_started` 在 `on_start` 全部
   通过后发出；终态事件在 `on_end` 通过并提交后发出。`on_start` / `on_end` 的监听器共享同一活 `Context`，
-  写入随结果一起提交；任一监听器抛错即中断该槽位并进入该层失败/重试路径。
-- **失败收尾**：`on_error` 只在最终失败/中断时触发一次（中间重试不触发），在失败快照提交前执行，写入随
-  失败快照提交；自身异常只记日志，不覆盖原始错误，也不再递归触发钩子。
+  写入随结果一起提交；任一监听器抛错即中断该槽位并进入该层失败路径（Job 走重试/失败，Stage 直接失败）。
+- **失败收尾**：`on_error` 只在最终失败/中断时触发一次（Job 中间重试不触发），在失败快照提交前执行，
+  写入随失败快照提交；自身异常只记日志，不覆盖原始错误，也不再递归触发钩子。
 - **Flow 钩子**：`on_start` 仅首次运行触发（`resume` 不重触发），失败则 Run 不执行任何 Stage 并以钩子错误
   落盘 `failed`；`on_end` 仅 `succeeded` 提交前触发，失败则 Run 变为 `failed`；`on_error` 仅 `failed`
   终态前触发，错误参数是 `snapshot.error` 字符串。`paused` / `cancelled` 不触发 Flow 钩子。
 - **分发与异步**：Flow 钩子在驱动线程（`run` / `resume` 调用方），Stage / Job 钩子在该 Stage 任务线程；
   `async def` 钩子复用引擎异步通道，无独立超时。
-- **类内绑定**：`Stage` 实例化时把类体内第一个参数为 `self` 的 `@job` 方法与钩子方法绑定到实例，并为每个
-  实例复制独立的 `Hooks` 与全部 `Job`；模块级函数与 `staticmethod` 不绑定，`classmethod` 拒绝。
+- **类内绑定**：`Stage` 实例化时把类体内第一个参数为 `self` 的 `@job()` 方法与钩子方法绑定到实例，并为
+  每个实例复制独立的 `Hooks` 与全部 `Job`；模块级函数与 `staticmethod` 不绑定，`classmethod` 拒绝。
+
+## process 执行后端
+
+- `Stage(executor="process")` 与 thread Stage 内的 `Job(executor="process")` 两种路径共用
+  `process_backend.py` 的请求/结果协议。父 Engine 在提交 process Stage 前完成 Stage 进入提交（visits、
+  status、Job 摘要初始化）与协调许可申请；stage/job 事件由子进程执行后随结果回传并由父进程重放到事件
+  时间线。对 process Stage 以 `run_process(timeout=None)` 运行整个 Stage，Job 的 `timeout` 在子进程内
+  生效；对 thread Stage 内的 process Job，父进程以 Job `timeout` 硬超时并丢弃失控 worker。
+- 子进程通过 `_execute_request` 用简化 `_ChildFlow`（只提供 `name` / `stages` / `policies` / `hooks` /
+  `stage()`）复用同一 Engine 执行一次已准备的 Stage attempt 或一次 Job 调用，返回 `ProcessResult`
+  （state、Stage/Job 快照、事件、等待、信号确认、错误类型）。
+- 子进程持有本地 `InMemoryStateStore`（`_CancelStore` 在协作取消标志置位时把 `run_status` 报成
+  `PAUSED` 以触发 `ctx.checkpoint()`）与局部 runtime；`_coordination_enabled=False`（协调器留在父进程
+  许可内），`_defer_enabled=False`（进程 Stage 子进程内的 Job 退避重试为阻塞式；Job 级 process 后端的
+  重试与延迟退避由父进程驱动）。
+- 父 Engine 重放子进程事件（自定义事件、清理失败事件），确认信号，按 state 差分与子 Stage 快照提交 CAS；
+  超时/崩溃/取消宽限强杀分别转 `StageTimeoutError` / `ProcessExecutionError` / `RunInterrupted`，按普通
+  Job 失败/重试或暂停语义处理。
+- `ProcessPool` 固定 spawn 上下文，每 worker 独立 Pipe + `multiprocessing.Event`，单任务串行；
+  `max_tasks_per_child` 达到后丢弃 worker，下次任务补位；`shutdown(wait=True)` 发送停止哨兵并回收进程。
+- 构建期 `Flow` 校验 `executor` 取值、禁止 process Stage 内显式 process Job（无嵌套 process），并对
+  process Stage/Job/钩子执行 pickle 校验（lambda、闭包、局部定义在构建期失败）。
+
+## wait / signal 与运行作用域清理
+
+- 等待邮箱持久化在 `RunSnapshot.waits` 与 `run_signals` 表；`ctx.wait(name, timeout)` 先检查待消费信号
+  （attempt 内 `signal_reserved` 跳过已占用），命中则登记确认并返回；否则抛内部 `RunSuspended`，
+  Engine 把 Stage 回 `pending`（保留 Job 摘要与 `partial_state`）并写入 `WaitRecord`，无就绪/在途任务时
+  提交 `run_waiting` 并退出驱动。
+- 占用/确认随 Job 或 Stage 成功提交；失败/中断释放占用，信号留在邮箱可再次交付（至少一次）。
+  `ControlPlane.signal` 落盘信号并追加 `signal_received`，命中 `waiting` 同名等待时调用 `_wake_waiting`：
+  CAS 把状态改成 `running`（无 admit）或 `queued`（走 App 准入），清等待、发带 `reason` 的 `run_resumed`、
+  入队 `START`。超时由 App 调度线程调用 `expire_wait`（`clear_waits=False` 保留过期记录），Stage 重跑时
+  `_wait_for_signal` 见过期记录抛 `WaitTimeoutError`。
+- `_RuntimeScope` 持有 runtime 值与 `(key, callback)` 清理列表；Engine 按 `run_id` 维护作用域，thread
+  后端跨 `pause`/`waiting` 保留，Run 终态/取消、`close_run_scope` 与 `engine.close()` 时 LIFO 关闭；
+  process 子进程在 `_execute_request` 结束时先清理再返回。清理失败只发 `cleanup_failed` 并记日志。
+
+## 可观测性与日志上下文
+
+- `ctx.emit` 经 `_Services.emit` 调 `_emit_custom`，先用 store `check_state` 验证名称/负载可序列化，再追加
+  `EventType.CUSTOM`；`EventHooks` 维护 `_named` 订阅表，追加事件时按自定义 `data["name"]` 或事件类型
+  值合并匹配监听器，并保持 `strict` 异常语义。
+- `log_context` 用 `ContextVar` 保存扁平字典；`Engine._run_task` / `_run_job` / 子进程 `_execute_request`
+  在入口设置上下文并在 finally 复位，parallel Job 线程继承父线程上下文副本。`LogContextFilter` 写入
+  `crawlflow_*` 字段；`App(log_context=True)` 幂等安装到 root handlers。
 
 ## 暂停、取消与注入
 
@@ -166,7 +280,7 @@ sequenceDiagram
     participant Store as StateStore
     participant Eng as 在途 Stage
     Ext->>CP: pause(run_id)
-    CP->>Store: CAS status=paused + run_paused（级联子 Run）
+    CP->>Store: CAS status=paused + run_paused
     Eng->>Store: checkpoint 读快照 → RunInterrupted
     Eng->>Store: Stage 回 pending（保留 partial_state 与已完成 Job）
     Ext->>CP: inject(state, expected_version)
@@ -175,79 +289,59 @@ sequenceDiagram
     CP->>Store: status=running + run_resumed + enqueue start
 ```
 
-- 暂停/取消是协作式：控制面只写状态，Stage 在 `ctx.checkpoint()` 或等待协调许可/`join` 时响应。
+- 暂停/取消是协作式：控制面只写状态，Stage 在 `ctx.checkpoint()` 或等待协调许可时响应；没有跨 Run 级联。
 - 注入直接改存储快照；在途 Stage 持有开始时的深拷贝，看不到中途注入，需 `pause → inject → resume`
   才能生效。恢复时当前快照（含注入）之上叠加 `partial_state`，二者都保留。
-- `cancel` 是终态但可 `resume`；`resume` 会重置仍为 `running` 的 Stage。
-
-## 子 Run
-
-```mermaid
-sequenceDiagram
-    participant Parent as 父 Stage
-    participant Eng as Engine
-    participant Sub as SubRunner(App)
-    participant Pool as Executor
-    Parent->>Eng: ctx.spawn(flow=..., state=...)
-    Eng->>Sub: create_child(parent_run_id, ...)
-    Eng->>Pool: submit _run_child（先取 sub_run_policies）
-    Pool->>Sub: execute(child_id)
-    Parent->>Eng: ctx.join(ids)
-    Eng->>Sub: wait(ids, abort=父 Run 是否中断)
-    Eng-->>Parent: list[RunSummary]（失败是数据）
-```
-
-- 子 Run 是独立 Run，有独立快照与事件，`parent_run_id` 指向父。
-- 父 Stage 阻塞在 `join` 时占用一个执行器线程；执行器最多允许 `max_workers - 1` 个并发 `join`，
-  达到上限时 `join` 立即抛 `SubRunError`，为子 Run 保留最后一个线程。
-- `join(timeout=...)` 为整体等待上限，超时抛 `SubRunError`；返回前还会等待子 Run 的收尾任务，
-  保证父事件流已写入对应的 `sub_run_finished`。
-- 父 Run 暂停/取消时，`join` 的 `abort` 为真，子 Run 被级联控制；尚未开始的子 Run 被 `cancelled`。
-- `sub_run_policies` 围绕每个子 Run 的启动获取；Flow 级政策也一并叠加。
+- `cancel` 是终态但可 `resume`；`resume` 会重置仍为 `running` 的 Stage。`failed` 需要先 `retry`。
 
 ## 协调
 
 `Policy(key, min_interval, max_concurrency, exclusive)` 在进程内 `Coordinator` 上获取许可：
 
-- Stage 自身：`Flow.policies + Stage.policies`，围绕一次尝试；
-- 子 Run 启动：`Flow.policies + Stage.sub_run_policies`，围绕 child `execute`。
+- 围绕 Stage 自身执行：`Flow.policies + Stage.policies`；同一 key 取更小容量，按 key 全局排序后依次获取
+  以避免多策略死锁。
 
 `key` 用 `{run_id}/{stage}/{flow}` 与 `state` 键解析后计数；等待期间轮询 `abort`，暂停/取消时不再死等。
-协调器不跨进程。
+协调器不跨进程。0.7 没有子 Run 级策略。
 
 ## 并发与一致性
 
 | 机制 | 作用 |
 | --- | --- |
-| 运行租约 + 心跳 | 同一 Run 同一时刻只有一个驱动者；无主 `running` 运行由回收线程重新入队 |
+| 运行租约 + 心跳 | 同一 Run 同一时刻只有一个驱动者；无主且无 pending 指令的 `running` 运行由调度线程重新入队 |
 | 快照 CAS | 保存校验版本，冲突抛 `SnapshotConflictError` |
 | 单 Run 单写入者 | 一次 `run`/`resume` 驱动一个 Run；START 指令对同一运行去重 |
+| 准入原子性 | `try_admit_run` 在存储锁/`BEGIN IMMEDIATE` 内统计 `running` 与标签上限并迁移状态 |
 | 运行态注册表 | `_states[run_id]` 单例，身份校验防止 resume 后旧任务重复调度 |
 | 在途 token | 同一 Stage 不重复提交 |
-| 指令去重 | 按 `(run_id, stage, kind)` 只留一条 `pending`/`claimed` |
+| Stage 计划调度 | 按 `next_stages` 计划推进：串行后缀一次一个 Stage，`parallel` 组按组自身的 `max_workers` 限额；失败后不再启动新 Stage |
+| 指令去重 | 按 `(run_id, stage, kind)` 只留一条 `pending` 指令；`claimed` 不阻止延迟重试入队 |
 | 指令租约 + 续约 | 崩溃 worker 到期释放；执行中 worker 心跳保活；完成时校验归属 |
-| join 容量守卫 | 最多 `max_workers - 1` 个并发 join，超出立即失败而非死锁 |
+| 信号邮箱 | `run_signals` 持久化 FIFO，ack 仅把 `pending` 置为 `acked`；确认随 Job/Stage 成功提交 |
 | 存储内锁 | 内存后端 RLock；SQLite 每操作独立连接 + `BEGIN IMMEDIATE` |
 | 事件 seq | 存储分配，单调递增 |
 
 ## 物理存储
 
-SQLite 后端五张表：
+SQLite 后端六张表（WAL，`busy_timeout` 默认 5s；打开时新建表，**没有旧库迁移路径**）：
 
 | 表 | 内容 | 关键字段 / 索引 |
 | --- | --- | --- |
-| `runs` | 运行快照（state 为序列化 blob） | 主键 `run_id`，`version`，`parent_run_id`；索引 `idx_runs_status`、`idx_runs_parent` |
-| `run_stages` | 各 Stage 状态与 Job 摘要 | 主键 `(run_id, name)`，含 `attempts`/`visits`/`jobs`/`partial_state` |
+| `runs` | 运行快照（state 为序列化 blob） | 主键 `run_id`，`version`，`state`，`labels`/`priority`/`waits`；索引 `idx_runs_status`（`status, updated_at`） |
+| `run_stages` | 各 Stage 状态与 Job 摘要 | 主键 `(run_id, name)`，含 `visits`/`jobs`/`partial_state` |
 | `events` | 事件时间线 | 主键 `(run_id, seq)` |
-| `commands` | 指令队列 | 主键 `id`，`kind`；索引 `idx_commands_status` |
+| `commands` | 指令队列 | 主键 `id`，`kind`，`due_at`，`priority`；索引 `idx_commands_status`（`status, created_at, id`） |
 | `run_leases` | 运行租约 | 主键 `run_id`，`owner`，`expires_at` |
+| `run_signals` | 信号邮箱 | 主键 `id`，`(run_id, name, status, created_at)` 索引 `idx_signals_run`，`payload` 经 codec 序列化 |
 
-表在打开时创建，无旧库迁移路径。`save_snapshot` 增量写：`state` blob 未变则不重写该列，Stage 行只
-upsert 有变化者。
+`save_snapshot` 增量写：`state` blob 未变则不重写该列，Stage 行只 upsert 有变化者。0.7 表结构没有
+`parent_run_id`，也没有 `run_stages.attempts` / `retry_at` / `retry_attempt`。
 
-## 双栈执行与 gevent
+## 同步/异步执行
 
-- 同步 Job/Stage 直接调用；配置 `timeout` 时在守护线程中执行并 `join`。
-- 异步 Job/Stage 默认提交到私有 asyncio 循环线程，超时用 `asyncio.wait_for`。
-- gevent 已 monkey patch 时，私有循环线程会阻塞 hub：引擎改为在调用线程内新建事件循环，用
-  `asyncio.wait_for` 实现超时；由运行时检测，宿主无需配置。
+- 同步 Job 直接调用；配置 `timeout` 时在守护线程中执行并 `join(timeout)`，超时抛 `StageTimeoutError`。
+- 异步 Job（`async def` 或返回 awaitable）与异步钩子在**调用线程**内新建 asyncio 事件循环运行，
+  超时用 `asyncio.wait_for`；引擎不持有专用事件循环线程。
+- 若调用线程已经处于运行中的 asyncio 事件循环内，引擎拒绝执行异步 Job/钩子并抛 `CrawlflowError`，
+  提示改用同步 Stage 或在 worker 线程运行引擎。
+- 0.7 删除了 gevent 自动检测与内联事件循环适配：gevent monkey-patch 环境不再被自动识别或适配。

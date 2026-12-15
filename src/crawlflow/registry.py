@@ -11,7 +11,6 @@ from .errors import FlowConfigError
 from .executor import Executor
 from .flow import Flow
 from .state import RunSnapshot, StateStore
-from .subrunner import SubRunner
 
 
 class FlowRegistry:
@@ -22,18 +21,18 @@ class FlowRegistry:
         *,
         store: StateStore,
         executor: Executor | None = None,
-        subrunner: SubRunner | None = None,
         sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
         run_lease: float | None = 30.0,
+        defer_retries: bool = False,
     ) -> None:
         self._store = store
         self._executor = executor
         self._owns_executor = executor is None
-        self._subrunner = subrunner
         self._sleep = sleep
         self._clock = clock
         self._run_lease = run_lease
+        self._defer_retries = defer_retries
         self._flows: dict[str, Flow[Any]] = {}
         self._engines: dict[str, Engine[Any]] = {}
         self._lock = threading.RLock()
@@ -69,10 +68,10 @@ class FlowRegistry:
                 engine = flow.build(
                     store=self._store,
                     executor=self.executor,
-                    subrunner=self._subrunner,
                     sleep=self._sleep,
                     clock=self._clock,
                     run_lease=self._run_lease,
+                    defer_retries=self._defer_retries,
                 )
                 self._engines[name] = engine
             return engine

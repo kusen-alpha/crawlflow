@@ -27,11 +27,10 @@ def build_flow(stages: int) -> Flow[dict[str, Any]]:
 
         return run
 
-    return Flow(
-        name=f"bench{stages}",
-        entry=tuple(f"s{index}" for index in range(stages)),
-        stages=[make(index) for index in range(stages)],
-    )
+    made = [make(index) for index in range(stages)]
+    for current, successor in zip(made, made[1:], strict=False):
+        current.next_stages = (successor,)
+    return Flow(name=f"bench{stages}", entry=made[0])
 
 
 def median_ms(fn: Callable[[], Any], repeat: int = 5) -> float:

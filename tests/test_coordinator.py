@@ -5,7 +5,7 @@ import time
 from typing import Any
 
 import pytest
-from helpers import wait_until
+from helpers import link, wait_until
 
 from crawlflow import (
     ControlPlane,
@@ -92,8 +92,7 @@ def test_flow_policy_serializes_parallel_stages() -> None:
 
     flow = Flow(
         name="g",
-        entry=("a", "b"),
-        stages=[make("a"), make("b")],
+        entry=link(make("a"), make("b")),
         policies=[Policy(key="g", max_concurrency=1)],
     )
     store = InMemoryStateStore()
@@ -109,49 +108,6 @@ def test_flow_policy_serializes_parallel_stages() -> None:
     assert elapsed >= 0.18, f"serialized stages took {elapsed:.2f}s, expected >= 0.18"
 
 
-def test_next_limit_merges_with_a_stricter_stage_policy() -> None:
-    lock = threading.Lock()
-    counters = {"active": 0, "peak": 0}
-    sibling_key = "g:root:next:{run_id}"
-
-    def make(name: str) -> Any:
-        @stage(name=name, policies=(Policy(key=sibling_key, max_concurrency=1),))
-        def slow(ctx: Any) -> None:
-            with lock:
-                counters["active"] += 1
-                counters["peak"] = max(counters["peak"], counters["active"])
-            time.sleep(0.1)
-            with lock:
-                counters["active"] -= 1
-
-        return slow
-
-    root = stage(name="root", next_stages=("a", "b"), next_limit=2)(lambda ctx: None)
-    flow = Flow(name="g", entry=("root",), stages=[root, make("a"), make("b")])
-    engine = flow.build(store=InMemoryStateStore())
-    try:
-        snapshot = engine.run(run_id="r1")
-    finally:
-        engine.close()
-
-    assert snapshot.status is RunStatus.SUCCEEDED
-    assert counters["peak"] == 1, "the stricter policy must win over next_limit"
-
-
-def test_next_limit_keeps_the_first_policy_on_equal_capacity() -> None:
-    sibling_key = "g:root:next:{run_id}"
-    only = stage(
-        name="a", policies=(Policy(key=sibling_key, max_concurrency=2),)
-    )(lambda ctx: None)
-    root = stage(name="root", next_stages=("a",), next_limit=2)(lambda ctx: None)
-    flow = Flow(name="g", entry=("root",), stages=[root, only])
-    engine = flow.build(store=InMemoryStateStore())
-    try:
-        snapshot = engine.run(run_id="r1")
-    finally:
-        engine.close()
-
-    assert snapshot.status is RunStatus.SUCCEEDED
 
 
 def test_cancel_aborts_a_waiting_stage_and_releases_its_permits() -> None:
@@ -172,8 +128,8 @@ def test_cancel_aborts_a_waiting_stage_and_releases_its_permits() -> None:
     def wait(ctx: Any) -> None:
         ctx.state["done"] = True
 
-    holder = Flow(name="holder", entry=("hold",), stages=[hold])
-    contender = Flow(name="contender", entry=("wait",), stages=[wait])
+    holder = Flow(name="holder", entry=hold)
+    contender = Flow(name="contender", entry=wait)
     holder_engine = holder.build(store=store, executor=executor)
     contender_engine = contender.build(store=store, executor=executor)
     outcome: dict[str, Any] = {}
@@ -283,3 +239,30 @@ def test_wake_all_lets_waiters_recheck_their_abort_predicate() -> None:
 
     assert not thread.is_alive()
     assert outcome["permit"] is None
+
+
+def test_same_key_flow_and_stage_policies_keep_tightest_capacity() -> None:
+    @stage(
+        name="only",
+        policies=(
+            Policy(key="g", max_concurrency=1),
+            Policy(key="g", max_concurrency=4),
+        ),
+    )
+    def only(ctx: Any) -> None:
+        ctx.state["ok"] = True
+
+    flow = Flow(
+        name="f",
+        entry=only,
+        policies=[Policy(key="g")],
+    )
+    store = InMemoryStateStore()
+    engine = flow.build(store=store)
+    try:
+        snapshot = engine.run(run_id="r1")
+    finally:
+        engine.close()
+
+    assert snapshot.status is RunStatus.SUCCEEDED
+    assert snapshot.state["ok"] is True

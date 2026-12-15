@@ -1,49 +1,59 @@
-"""Flow definition: a validated DAG assembled from forward ``next_stages`` edges."""
+"""Flow definition: an entry stage plus a serial/parallel successor plan."""
 
 from __future__ import annotations
 
 import inspect
+import pickle
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic
 
 from .context import Context, S
 from .coordinator import Policy
 from .errors import FlowConfigError
 from .stage import (
+    Backend,
     Hooks,
-    Job,
-    OnError,
-    ParallelGroup,
-    RetryPolicy,
     Stage,
+    StageGroup,
     as_stage,
+    plan_items,
 )
 from .state import RunSnapshot, StateStore
 
 if TYPE_CHECKING:
     from .engine import Engine
     from .executor import Executor
-    from .subrunner import SubRunner
 
-_UNUSED_REASON = "unused: not reachable from entry"
+StageInput = Stage[Any] | type[Stage[Any]] | Callable[[Context[Any]], Any]
+
+
+@dataclass(frozen=True)
+class StageNode:
+    """One stage plus the successor plan that runs after it."""
+
+    stage: Stage[Any]
+    then: tuple[StagePlanNode, ...] = ()
+
+
+StagePlanNode = StageNode | StageGroup
 
 
 class Flow(Generic[S]):
-    """A validated DAG of stages whose edges come from ``next_stages``.
+    """An entry stage whose ``next_stages`` plan is resolved at construction.
 
-    Each stage names the stages that may start after it. Declaration order
-    carries no meaning: execution order comes from the edges only. ``entry``
-    lists the stages that start a run; every other stage must be reachable
-    from them. Unreachable stages are reported by :meth:`describe` as unused
-    and never execute.
+    A ``next_stages`` sequence runs its stages serially in declaration order;
+    ``parallel(...)`` groups run concurrently, capped by their own
+    ``max_workers``. Each stage's own ``next_stages`` continues its
+    branch, so the flow is a tree of serial and parallel stage plans. A stage
+    failure stops new work and fails the run once in-flight stages finish.
     """
 
     def __init__(
         self,
         *,
         name: str,
-        entry: Sequence[str],
-        stages: Sequence[Stage[S] | Callable[[Context[S]], Any]],
+        entry: StageInput,
         policies: Sequence[Policy] = (),
         hooks: Hooks[RunSnapshot] | None = None,
     ) -> None:
@@ -51,38 +61,20 @@ class Flow(Generic[S]):
             raise FlowConfigError("flow name must be a non-empty string")
         if hooks is not None and not isinstance(hooks, Hooks):
             raise FlowConfigError(f"flow {name!r} hooks must be a Hooks instance")
-        normalized = [as_stage(item) for item in stages]
-        if not normalized:
-            raise FlowConfigError(f"flow {name!r} requires at least one stage")
-        seen: set[str] = set()
-        for item in normalized:
-            _validate_stage(item)
-            if item.name in seen:
-                raise FlowConfigError(f"flow {name!r} has duplicate stage name {item.name!r}")
-            seen.add(item.name)
+        plan, stages = _compile_plan_tree(name, entry)
         self._name = name
-        self._stages: tuple[Stage[Any], ...] = tuple(normalized)
+        self._plan: tuple[StagePlanNode, ...] = plan
+        self._stages: tuple[Stage[Any], ...] = stages
         self._index: dict[str, int] = {
             stage.name: index for index, stage in enumerate(self._stages)
         }
+        self._nodes: dict[str, StageNode] = _index_nodes(plan)
         for policy in policies:
             if not isinstance(policy, Policy):
                 raise FlowConfigError(f"flow {name!r} policies must be Policy instances")
         self._policies: tuple[Policy, ...] = tuple(policies)
         self._hooks: Hooks[RunSnapshot] = hooks if hooks is not None else Hooks()
-        _validate_hooks(self._hooks, f"flow {name!r}")
-        self._successors, self._deps = _resolve_edges(self._stages)
-        self._ancestors = {
-            stage.name: self._walk_up(stage.name) for stage in self._stages
-        }
-        self._descendants = {
-            stage.name: self._walk_down(stage.name) for stage in self._stages
-        }
-        self._validate_graph()
-        self._entry = _validate_entry(entry, self._index, self._deps)
-        self._unused = frozenset(self._index) - _reachable(self._entry, self._successors)
-        self._group_policies = _build_group_policies(name, self._stages)
-        self._hooks.freeze()
+        self._hooks.validate(f"flow {name!r}")
         for item in self._stages:
             item.freeze()
 
@@ -102,15 +94,6 @@ class Flow(Generic[S]):
     def hooks(self) -> Hooks[RunSnapshot]:
         return self._hooks
 
-    @property
-    def entry(self) -> tuple[str, ...]:
-        return self._entry
-
-    @property
-    def unused(self) -> frozenset[str]:
-        """Stages not reachable from ``entry``; they never execute."""
-        return self._unused
-
     def stage(self, name: str) -> Stage[Any]:
         try:
             return self._stages[self._index[name]]
@@ -118,38 +101,22 @@ class Flow(Generic[S]):
             raise FlowConfigError(f"flow {self._name!r} has no stage {name!r}") from None
 
     def index_of(self, name: str) -> int:
-        return self._index[name]
-
-    def dependencies(self, name: str) -> tuple[str, ...]:
-        return self._deps[name]
-
-    def ancestors(self, name: str) -> frozenset[str]:
-        """Every stage that must finish before ``name`` can start."""
-        return self._ancestors[name]
-
-    def descendants(self, name: str) -> frozenset[str]:
-        """``name`` plus every stage that transitively depends on it."""
-        return self._descendants[name]
-
-    def group_policies(self, name: str) -> tuple[Policy, ...]:
-        """Policies the flow derives from incoming ``next_limit`` fan-outs."""
-        return self._group_policies.get(name, ())
+        try:
+            return self._index[name]
+        except KeyError:
+            raise FlowConfigError(f"flow {self._name!r} has no stage {name!r}") from None
 
     def describe(self) -> str:
-        """Render the plan in topological order with entry, limits and unused."""
-        lines = [f"flow {self._name!r} entry=({', '.join(map(repr, self._entry))},)"]
-        for name in self._topological():
-            stage = self._stages[self._index[name]]
-            line = f"  {name}"
-            if stage.next_stages:
-                line += f" -> {', '.join(stage.next_stages)}"
-                if stage.next_limit is not None:
-                    line += f" (limit {stage.next_limit}/run)"
-            deps = self._deps[name]
-            if deps:
-                line += f"  <- {', '.join(deps)}"
-            if name in self._unused:
-                line += "  [unused]"
+        """Render the stage plan in execution order with successors."""
+        lines = [
+            f"flow {self._name!r} stages=({', '.join(s.name for s in self._stages)})"
+        ]
+        for stage in self._stages:
+            node = self._nodes[stage.name]
+            jobs = ", ".join(job.name for job in stage.iter_jobs())
+            line = f"  {stage.name}  jobs=({jobs})"
+            if node.then:
+                line += f"  next=({_describe_nodes(node.then)})"
             lines.append(line)
         return "\n".join(lines)
 
@@ -158,10 +125,10 @@ class Flow(Generic[S]):
         *,
         store: StateStore,
         executor: Executor | None = None,
-        subrunner: SubRunner | None = None,
         sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
         run_lease: float | None = 30.0,
+        defer_retries: bool = False,
     ) -> Engine[Any]:
         from .engine import Engine
 
@@ -169,273 +136,137 @@ class Flow(Generic[S]):
             flow=self,
             store=store,
             executor=executor,
-            subrunner=subrunner,
             sleep=sleep,
             clock=clock,
             run_lease=run_lease,
+            defer_retries=defer_retries,
         )
 
-    def _walk_up(self, name: str) -> frozenset[str]:
-        seen: set[str] = set()
-        stack = list(self._deps[name])
-        while stack:
-            current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            stack.extend(self._deps[current])
-        return frozenset(seen)
 
-    def _walk_down(self, name: str) -> frozenset[str]:
-        seen = {name}
-        stack = [name]
-        while stack:
-            current = stack.pop()
-            for stage in self._stages:
-                if stage.name not in seen and current in self._deps[stage.name]:
-                    seen.add(stage.name)
-                    stack.append(stage.name)
-        return frozenset(seen)
+def _compile_plan_tree(
+    flow_name: str, entry: Any
+) -> tuple[tuple[StagePlanNode, ...], tuple[Stage[Any], ...]]:
+    stages: list[Stage[Any]] = []
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+    root = _compile_stage(
+        flow_name, entry, stages, seen_ids, seen_names
+    )
+    return (root,), tuple(stages)
 
-    def _topological(self) -> list[str]:
-        """Kahn's order with declaration order as the tie-break."""
-        indegree = {name: len(deps) for name, deps in self._deps.items()}
-        ready = sorted(
-            (name for name, degree in indegree.items() if degree == 0),
-            key=self._index.__getitem__,
+
+def _compile_stage(
+    flow_name: str,
+    item: Any,
+    stages: list[Stage[Any]],
+    seen_ids: set[int],
+    seen_names: set[str],
+) -> StageNode:
+    stage = as_stage(item)
+    _validate_stage(stage)
+    if id(stage) in seen_ids:
+        raise FlowConfigError(
+            f"flow {flow_name!r} stage chain has a cycle at stage {stage.name!r}"
         )
-        order: list[str] = []
-        while ready:
-            name = ready.pop(0)
-            order.append(name)
-            for successor in self._successors[name]:
-                indegree[successor] -= 1
-                if indegree[successor] == 0:
-                    ready.append(successor)
-            ready.sort(key=self._index.__getitem__)
-        return order
+    if stage.name in seen_names:
+        raise FlowConfigError(
+            f"flow {flow_name!r} has duplicate stage name {stage.name!r}"
+        )
+    seen_ids.add(id(stage))
+    seen_names.add(stage.name)
+    stages.append(stage)
+    then = _compile_plan(
+        flow_name,
+        stage,
+        stage.next_stages,
+        stages,
+        seen_ids,
+        seen_names,
+    )
+    return StageNode(stage, then)
 
-    def _validate_graph(self) -> None:
-        _raise_on_cycle(self._deps)
 
-
-def _escape(name: str) -> str:
-    return name.replace("{", "{{").replace("}", "}}")
-
-
-def _resolve_edges(
-    stages: Sequence[Stage[Any]],
-) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
-    """Validate ``next_stages`` and invert it into a predecessor map."""
-    names = {stage.name for stage in stages}
-    successors: dict[str, tuple[str, ...]] = {}
-    for stage in stages:
-        targets = tuple(stage.next_stages)
-        for target in targets:
-            if target not in names:
-                raise FlowConfigError(
-                    f"stage {stage.name!r} names unknown next stage {target!r}"
+def _compile_plan(
+    flow_name: str,
+    owner: Stage[Any],
+    raw: Any,
+    stages: list[Stage[Any]],
+    seen_ids: set[int],
+    seen_names: set[str],
+) -> tuple[StagePlanNode, ...]:
+    if inspect.ismethod(raw):
+        raise FlowConfigError(
+            f"stage {owner.name!r} next_stages must be a value, not a method"
+        )
+    declared = inspect.getattr_static(type(owner), "next_stages", None)
+    if (
+        inspect.isfunction(declared)
+        or isinstance(declared, (staticmethod, classmethod))
+    ) and "next_stages" not in vars(owner):
+        raise FlowConfigError(
+            f"stage {owner.name!r} next_stages must be a value, not a method"
+        )
+    if raw is None:
+        return ()
+    nodes: list[StagePlanNode] = []
+    for entry in plan_items(raw):
+        if isinstance(entry, StageGroup):
+            nodes.append(
+                StageGroup(
+                    tuple(
+                        _compile_stage(
+                            flow_name, item, stages, seen_ids, seen_names
+                        )
+                        for item in entry.items
+                    ),
+                    entry.max_workers,
                 )
-            if target == stage.name:
-                raise FlowConfigError(f"stage {stage.name!r} cannot point to itself")
-        successors[stage.name] = targets
-    deps: dict[str, list[str]] = {name: [] for name in names}
-    for source, targets in successors.items():
-        for target in targets:
-            deps[target].append(source)
-    return successors, {name: tuple(edges) for name, edges in deps.items()}
-
-
-def _validate_entry(
-    entry: Sequence[str],
-    index: dict[str, int],
-    deps: dict[str, tuple[str, ...]],
-) -> tuple[str, ...]:
-    resolved = tuple(entry)
-    if not resolved:
-        raise FlowConfigError("flow entry must name at least one stage")
-    if len(set(resolved)) != len(resolved):
-        raise FlowConfigError(f"flow entry lists a stage twice: {list(resolved)}")
-    for name in resolved:
-        if name not in index:
-            raise FlowConfigError(f"flow entry names unknown stage {name!r}")
-        if deps[name]:
-            raise FlowConfigError(
-                f"entry stage {name!r} must not have predecessors: {list(deps[name])}"
             )
-    return resolved
+        else:
+            nodes.append(
+                _compile_stage(flow_name, entry, stages, seen_ids, seen_names)
+            )
+    return tuple(nodes)
 
 
-def _reachable(
-    entry: Sequence[str], successors: dict[str, tuple[str, ...]]
-) -> frozenset[str]:
-    seen: set[str] = set()
-    stack = list(entry)
-    while stack:
-        name = stack.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        stack.extend(successors[name])
-    return frozenset(seen)
+def _index_nodes(nodes: tuple[StagePlanNode, ...]) -> dict[str, StageNode]:
+    index: dict[str, StageNode] = {}
+    for node in nodes:
+        if isinstance(node, StageGroup):
+            index.update(_index_nodes(node.items))
+        else:
+            index[node.stage.name] = node
+            index.update(_index_nodes(node.then))
+    return index
 
 
-def _build_group_policies(
-    flow_name: str, stages: Sequence[Stage[Any]]
-) -> dict[str, tuple[Policy, ...]]:
-    group: dict[str, list[Policy]] = {stage.name: [] for stage in stages}
-    for stage in stages:
-        if stage.next_limit is None:
-            continue
-        key = f"{_escape(flow_name)}:{_escape(stage.name)}:next:{{run_id}}"
-        policy = Policy(key=key, max_concurrency=stage.next_limit)
-        for target in stage.next_stages:
-            group[target].append(policy)
-    return {name: tuple(policies) for name, policies in group.items()}
-
-
-def _raise_on_cycle(deps: dict[str, tuple[str, ...]]) -> None:
-    """Kahn's algorithm: a cycle leaves stages with unresolved dependencies."""
-    indegree = {name: len(edges) for name, edges in deps.items()}
-    dependents: dict[str, list[str]] = {name: [] for name in deps}
-    for name, edges in deps.items():
-        for dep in edges:
-            dependents[dep].append(name)
-    queue = [name for name, degree in indegree.items() if degree == 0]
-    resolved = 0
-    while queue:
-        name = queue.pop()
-        resolved += 1
-        for dependent in dependents[name]:
-            indegree[dependent] -= 1
-            if indegree[dependent] == 0:
-                queue.append(dependent)
-    if resolved != len(deps):
-        stuck = sorted(name for name, degree in indegree.items() if degree > 0)
-        raise FlowConfigError(f"dependency cycle among stages: {stuck}")
+def _describe_nodes(nodes: tuple[StagePlanNode, ...]) -> str:
+    parts: list[str] = []
+    for node in nodes:
+        if isinstance(node, StageGroup):
+            members = ", ".join(member.stage.name for member in node.items)
+            cap = "all" if node.max_workers is None else str(node.max_workers)
+            parts.append(f"parallel[{cap}]({members})")
+        else:
+            parts.append(node.stage.name)
+    return ", ".join(parts)
 
 
 def _validate_stage(item: Stage[Any]) -> None:
-    if not isinstance(item.name, str) or not item.name.strip():
-        raise FlowConfigError(f"stage {item!r} must have a non-empty name")
-    if item.timeout is not None and item.timeout <= 0:
-        raise FlowConfigError(f"stage {item.name!r} timeout must be positive")
-    try:
-        normalized = OnError(item.on_error)
-    except ValueError as error:
-        raise FlowConfigError(
-            f"stage {item.name!r} has invalid on_error {item.on_error!r}"
-        ) from error
-    if not isinstance(item.on_error, OnError):
-        item.on_error = normalized
-    if not isinstance(item.retry, RetryPolicy):
-        raise FlowConfigError(f"stage {item.name!r} retry must be a RetryPolicy")
-    if not isinstance(item.next_stages, tuple) or not all(
-        isinstance(name, str) and name for name in item.next_stages
-    ):
-        raise FlowConfigError(
-            f"stage {item.name!r} next_stages must be a tuple of non-empty strings"
-        )
-    if len(set(item.next_stages)) != len(item.next_stages):
-        raise FlowConfigError(f"stage {item.name!r} lists a next stage twice")
-    if item.next_limit is not None:
-        if (
-            isinstance(item.next_limit, bool)
-            or not isinstance(item.next_limit, int)
-            or item.next_limit < 1
-        ):
-            raise FlowConfigError(
-                f"stage {item.name!r} next_limit must be a positive integer"
-            )
-        if not item.next_stages:
-            raise FlowConfigError(
-                f"stage {item.name!r} next_limit requires next_stages"
-            )
-    for label, policies in (
-        ("policies", item.policies),
-        ("sub_run_policies", item.sub_run_policies),
-    ):
-        if not isinstance(policies, tuple) or not all(
-            isinstance(policy, Policy) for policy in policies
-        ):
-            raise FlowConfigError(
-                f"stage {item.name!r} {label} must be a tuple of Policy instances"
-            )
-    if (
-        not isinstance(item.concurrency, int)
-        or isinstance(item.concurrency, bool)
-        or item.concurrency < 1
-    ):
-        raise FlowConfigError(f"stage {item.name!r} concurrency must be a positive integer")
-    if not isinstance(item.retry_unfinished, bool):
-        raise FlowConfigError(f"stage {item.name!r} retry_unfinished must be a bool")
-    _validate_hooks(item.hooks, f"stage {item.name!r}")
-    _validate_jobs(item)
-
-
-def _validate_jobs(stage: Stage[Any]) -> None:
-    if not isinstance(stage.jobs, tuple) or not stage.jobs:
-        raise FlowConfigError(f"stage {stage.name!r} requires at least one job")
-    seen: set[str] = set()
-    for step in stage.jobs:
-        if isinstance(step, ParallelGroup):
-            if not step.jobs:
-                raise FlowConfigError(
-                    f"stage {stage.name!r} has an empty parallel group"
-                )
-            jobs: tuple[Any, ...] = step.jobs
-        elif isinstance(step, Job):
-            jobs = (step,)
-        else:
-            raise FlowConfigError(
-                f"stage {stage.name!r} jobs must contain Job or ParallelGroup entries"
-            )
-        for job in jobs:
-            _validate_job(stage, job, seen)
-
-
-def _validate_job(stage: Stage[Any], job: Any, seen: set[str]) -> None:
-    if not isinstance(job, Job):
-        raise FlowConfigError(
-            f"stage {stage.name!r} parallel groups must contain Job instances"
-        )
-    if not isinstance(job.name, str) or not job.name.strip():
-        raise FlowConfigError(f"stage {stage.name!r} job must have a non-empty name")
-    if job.name in seen:
-        raise FlowConfigError(f"stage {stage.name!r} has duplicate job name {job.name!r}")
-    seen.add(job.name)
-    if job.timeout is not None and job.timeout <= 0:
-        raise FlowConfigError(f"stage {stage.name!r} job {job.name!r} timeout must be positive")
-    if not isinstance(job.retry, RetryPolicy):
-        raise FlowConfigError(
-            f"stage {stage.name!r} job {job.name!r} retry must be a RetryPolicy"
-        )
-    if not isinstance(job.required, bool):
-        raise FlowConfigError(
-            f"stage {stage.name!r} job {job.name!r} required must be a bool"
-        )
-    _validate_callable(job._fn, 1, f"stage {stage.name!r} job {job.name!r}")
-    _validate_hooks(job.hooks, f"stage {stage.name!r} job {job.name!r}")
-
-
-_HOOK_ARITY = {"start": 1, "end": 1, "error": 2}
-
-
-def _validate_hooks(hooks: Hooks[Any] | None, label: str) -> None:
-    if not isinstance(hooks, Hooks):
-        raise FlowConfigError(f"{label} hooks must be a Hooks instance")
-    for kind, fn in hooks._items():
-        _validate_callable(fn, _HOOK_ARITY[kind], f"{label} on_{kind} hook")
-
-
-def _validate_callable(fn: Any, arity: int, label: str) -> None:
-    try:
-        signature = inspect.signature(fn)
-    except (TypeError, ValueError):
+    # Definition objects stay mutable until the flow freezes them.
+    item._validate()
+    if item.executor == Backend.PROCESS:
+        _require_picklable(item, f"stage {item.name!r}")
         return
+    for job in item.iter_jobs():
+        if job.executor == Backend.PROCESS:
+            _require_picklable(job, f"stage {item.name!r} job {job.name!r}")
+
+
+def _require_picklable(value: Any, label: str) -> None:
     try:
-        signature.bind(*([object()] * arity))
-    except TypeError as error:
+        pickle.dumps(value)
+    except Exception as error:  # noqa: BLE001 - any pickling failure is a config error
         raise FlowConfigError(
-            f"{label} must accept {arity} argument(s)"
-        ) from error
+            f"{label} uses the process executor but is not picklable/importable: {error}"
+        ) from None

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from helpers import chain, make_snapshot, wait_until
 
+import crawlflow.engine as engine_module
 from crawlflow import (
     App,
     ConflictError,
@@ -21,8 +22,8 @@ from crawlflow import (
     Hooks,
     InMemoryStateStore,
     Job,
+    JobGroup,
     JobSnapshot,
-    ParallelGroup,
     RetryPolicy,
     RunStatus,
     Stage,
@@ -30,7 +31,6 @@ from crawlflow import (
     StageStatus,
     job,
     parallel,
-    stage,
 )
 from crawlflow.state import stage_from_dict, stage_to_dict
 
@@ -86,17 +86,18 @@ def test_job_decorator_and_stage_class_plan() -> None:
 
     class Crawl(Stage[dict[str, Any]]):
         name = "crawl"
-        concurrency = 2
         jobs = (collect, Job(lambda ctx: None, name="done"))
 
     flow = chain("f", Crawl())
 
-    assert flow.stages[0].iter_jobs() == (collect, flow.stages[0].jobs[1])
+    bound_jobs = flow.stages[0].iter_jobs()
+    assert [item.name for item in bound_jobs] == ["collect", "done"]
+    assert bound_jobs[0] is not collect
     snapshot = run_flow(flow, InMemoryStateStore())
     assert snapshot.state == {"collected": True}
 
 
-def test_parallel_group_overlaps_with_concurrency_two() -> None:
+def test_parallel_group_overlaps_with_max_workers_two() -> None:
     barrier = threading.Barrier(2, timeout=5)
 
     def left(ctx: Any) -> None:
@@ -109,14 +110,16 @@ def test_parallel_group_overlaps_with_concurrency_two() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
-                jobs=(parallel(Job(left, name="left"), Job(right, name="right")),),
-                concurrency=2,
-            )
-        ],
+                jobs=(
+                    parallel(
+                        Job(left, name="left"),
+                        Job(right, name="right"),
+                        max_workers=2,
+                    ),
+                ),
+            ),
     )
     snapshot = run_flow(flow, InMemoryStateStore())
 
@@ -124,7 +127,7 @@ def test_parallel_group_overlaps_with_concurrency_two() -> None:
     assert snapshot.state == {"left": True, "right": True}
 
 
-def test_parallel_group_defaults_to_serial_execution() -> None:
+def test_parallel_group_defaults_to_full_concurrency() -> None:
     lock = threading.Lock()
     active = {"now": 0, "max": 0}
     finished: list[str] = []
@@ -143,9 +146,7 @@ def test_parallel_group_defaults_to_serial_execution() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(
                     parallel(
@@ -153,14 +154,123 @@ def test_parallel_group_defaults_to_serial_execution() -> None:
                         Job(track("b"), name="b"),
                     ),
                 ),
-            )
-        ],
+            ),
+    )
+    snapshot = run_flow(flow, InMemoryStateStore())
+
+    assert snapshot.status is RunStatus.SUCCEEDED
+    assert active["max"] == 2
+    assert sorted(finished) == ["a", "b"]
+
+
+def test_parallel_group_max_workers_one_serializes_in_declaration_order() -> None:
+    lock = threading.Lock()
+    active = {"now": 0, "max": 0}
+    finished: list[str] = []
+
+    def track(name: str) -> Any:
+        def run(ctx: Any) -> None:
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            time.sleep(0.02)
+            with lock:
+                active["now"] -= 1
+            finished.append(name)
+
+        return run
+
+    flow = Flow(
+        name="f",
+        entry=Stage(
+            name="s",
+            jobs=(
+                parallel(
+                    Job(track("a"), name="a"),
+                    Job(track("b"), name="b"),
+                    max_workers=1,
+                ),
+            ),
+        ),
     )
     snapshot = run_flow(flow, InMemoryStateStore())
 
     assert snapshot.status is RunStatus.SUCCEEDED
     assert active["max"] == 1
     assert finished == ["a", "b"]
+
+
+def test_abort_in_serialized_group_stops_remaining_jobs() -> None:
+    calls: list[str] = []
+
+    def boom(ctx: Any) -> None:
+        calls.append("boom")
+        raise RuntimeError("boom")
+
+    def later(ctx: Any) -> None:
+        calls.append("later")
+
+    flow = chain(
+        "f",
+        Stage(
+            name="s",
+            jobs=(
+                parallel(
+                    Job(boom, name="boom"),
+                    Job(later, name="later"),
+                    max_workers=1,
+                ),
+            ),
+        ),
+    )
+    snapshot = run_flow(flow, InMemoryStateStore())
+
+    assert snapshot.status is RunStatus.FAILED
+    assert calls == ["boom"]
+
+
+def test_abort_in_parallel_group_does_not_start_queued_jobs() -> None:
+    started: list[str] = []
+    release = threading.Event()
+    aborted = threading.Event()
+
+    def blocker(ctx: Any) -> None:
+        started.append("blocker")
+        release.wait(5)
+
+    def boom(ctx: Any) -> None:
+        started.append("boom")
+        aborted.set()
+        raise RuntimeError("boom")
+
+    def queued(ctx: Any) -> None:
+        started.append("queued")
+
+    flow = chain(
+        "f",
+        Stage(
+            name="s",
+            jobs=(
+                parallel(
+                    Job(blocker, name="blocker"),
+                    Job(boom, name="boom"),
+                    Job(queued, name="queued"),
+                    max_workers=2,
+                ),
+            ),
+        ),
+    )
+
+    def release_once_aborted() -> None:
+        assert aborted.wait(5)
+        release.set()
+
+    threading.Thread(target=release_once_aborted, daemon=True).start()
+    snapshot = run_flow(flow, InMemoryStateStore())
+
+    assert snapshot.status is RunStatus.FAILED
+    assert "queued" not in started
+    assert "blocker" in started
 
 
 def test_parallel_same_key_write_is_last_writer_wins() -> None:
@@ -175,19 +285,16 @@ def test_parallel_same_key_write_is_last_writer_wins() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(
                     parallel(
                         Job(writer("a"), name="a"),
                         Job(writer("b"), name="b"),
+                        max_workers=2,
                     ),
                 ),
-                concurrency=2,
-            )
-        ],
+            ),
     )
     store = InMemoryStateStore()
     snapshot = run_flow(flow, store)
@@ -196,14 +303,17 @@ def test_parallel_same_key_write_is_last_writer_wins() -> None:
     assert snapshot.state["shared"] in {"a", "b"}
 
 
-def test_parallel_group_drains_before_the_stage_fails() -> None:
+def test_parallel_group_finishes_in_flight_siblings_before_the_stage_fails() -> None:
     ran: list[str] = []
+    slow_started = threading.Event()
 
     def failing(ctx: Any) -> None:
+        slow_started.wait(5)
         ran.append("failing")
         raise RuntimeError("boom")
 
     def slow(ctx: Any) -> None:
+        slow_started.set()
         time.sleep(0.03)
         ran.append("slow")
         ctx.state["slow"] = True
@@ -213,24 +323,21 @@ def test_parallel_group_drains_before_the_stage_fails() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(
                     parallel(
                         Job(failing, name="failing"),
-                        Job(slow, name="slow", required=False),
+                        Job(slow, name="slow", on_error="skip"),
                     ),
                     Job(after, name="after"),
                 ),
-            )
-        ],
+            ),
     )
     snapshot = run_flow(flow, InMemoryStateStore())
 
     assert snapshot.status is RunStatus.FAILED
-    assert ran == ["failing", "slow"]
+    assert sorted(ran) == ["failing", "slow"]
     assert snapshot.stages["s"].jobs["slow"].status is StageStatus.SUCCEEDED
 
 
@@ -243,13 +350,10 @@ def test_optional_job_failure_is_recorded_and_stage_succeeds() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
-                jobs=(Job(flaky, name="flaky", required=False), Job(solid, name="solid")),
-            )
-        ],
+                jobs=(Job(flaky, name="flaky", on_error="skip"), Job(solid, name="solid")),
+            ),
     )
     store = InMemoryStateStore()
     snapshot = run_flow(flow, store)
@@ -262,7 +366,7 @@ def test_optional_job_failure_is_recorded_and_stage_succeeds() -> None:
     events = [
         event for event in store.events(run_id="r1") if event.type is EventType.JOB_FAILED
     ]
-    assert events[0].data["required"] is False
+    assert events[0].data["on_error"] == "skip"
 
 
 def test_serial_jobs_may_overwrite_and_delete_state() -> None:
@@ -279,34 +383,6 @@ def test_serial_jobs_may_overwrite_and_delete_state() -> None:
     assert snapshot.state == {"x": 10, "z": 3}
 
 
-def test_multiple_branch_results_is_a_contract_error() -> None:
-    def one(ctx: Any) -> str:
-        return "b"
-
-    def two(ctx: Any) -> str:
-        return "c"
-
-    flow = chain(
-               "f",
-               Stage(name="a", jobs=(Job(one, name="one"), Job(two, name="two"))),
-               stage(name="b")(lambda ctx: None),
-               stage(name="c")(lambda ctx: None),
-           )
-    snapshot = run_flow(flow, InMemoryStateStore())
-
-    assert snapshot.status is RunStatus.FAILED
-    assert "multiple next stages" in (snapshot.stages["a"].error or "")
-
-
-def test_unknown_branch_target_is_a_contract_error() -> None:
-    def jump(ctx: Any) -> str:
-        return "ghost"
-
-    flow = chain("f", Stage(name="a", jobs=(Job(jump, name="jump"),)))
-    snapshot = run_flow(flow, InMemoryStateStore())
-
-    assert snapshot.status is RunStatus.FAILED
-    assert "unknown next stage" in (snapshot.stages["a"].error or "")
 
 
 def test_job_retry_succeeds_and_emits_events() -> None:
@@ -320,13 +396,10 @@ def test_job_retry_succeeds_and_emits_events() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(Job(flaky, name="flaky", retry=RetryPolicy(max_attempts=3, backoff=2.0)),),
-            )
-        ],
+            ),
     )
     store = InMemoryStateStore()
     sleeps: list[float] = []
@@ -347,13 +420,10 @@ def test_job_failure_after_retries_fails_the_stage() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(Job(bad, name="bad", retry=RetryPolicy(max_attempts=2)),),
-            )
-        ],
+            ),
     )
     snapshot = run_flow(flow, InMemoryStateStore())
 
@@ -364,7 +434,7 @@ def test_job_failure_after_retries_fails_the_stage() -> None:
     assert snapshot.stages["s"].jobs["bad"].attempts == 2
 
 
-def test_stage_retry_resumes_only_unfinished_jobs() -> None:
+def test_job_retry_resumes_only_the_failed_job() -> None:
     calls = {"first": 0, "second": 0}
 
     def first(ctx: Any) -> None:
@@ -379,14 +449,13 @@ def test_stage_retry_resumes_only_unfinished_jobs() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
-                jobs=(Job(first, name="first"), Job(second, name="second")),
-                retry=RetryPolicy(max_attempts=2),
-            )
-        ],
+                jobs=(
+                    Job(first, name="first"),
+                    Job(second, name="second", retry=RetryPolicy(max_attempts=2)),
+                ),
+            ),
     )
     store = InMemoryStateStore()
     snapshot = run_flow(flow, store)
@@ -394,49 +463,15 @@ def test_stage_retry_resumes_only_unfinished_jobs() -> None:
     assert snapshot.status is RunStatus.SUCCEEDED
     assert calls == {"first": 1, "second": 2}
     assert snapshot.state == {"first": True, "second": True}
-    assert snapshot.stages["s"].attempts == 2
-    assert job_types(store).count(EventType.STAGE_RETRY_SCHEDULED) == 1
-
-
-def test_retry_unfinished_false_reruns_every_job() -> None:
-    calls = {"first": 0, "second": 0}
-
-    def first(ctx: Any) -> None:
-        calls["first"] += 1
-        ctx.state["first"] = calls["first"]
-
-    def second(ctx: Any) -> None:
-        calls["second"] += 1
-        if calls["second"] == 1:
-            raise RuntimeError("boom")
-        ctx.state["second"] = True
-
-    flow = Flow(
-        name="f",
-        entry=("s",),
-        stages=[
-            Stage(
-                name="s",
-                jobs=(Job(first, name="first"), Job(second, name="second")),
-                retry=RetryPolicy(max_attempts=2),
-                retry_unfinished=False,
-            )
-        ],
-    )
-    snapshot = run_flow(flow, InMemoryStateStore())
-
-    assert snapshot.status is RunStatus.SUCCEEDED
-    assert calls == {"first": 2, "second": 2}
-    assert snapshot.state == {"first": 2, "second": True}
-    # a full rerun discards prior job history, so summaries restart at one
-    assert snapshot.stages["s"].jobs["first"].attempts == 1
+    assert snapshot.stages["s"].visits == 1
+    assert job_types(store).count(EventType.JOB_RETRY_SCHEDULED) == 1
 
 
 def test_job_timeout_fails_the_stage() -> None:
     def slow(ctx: Any) -> None:
         time.sleep(0.5)
 
-    flow = chain("f", Stage(name="s", timeout=5.0, jobs=(Job(slow, name="slow", timeout=0.02),)))
+    flow = chain("f", Stage(name="s", jobs=(Job(slow, name="slow", timeout=0.02),)))
     started = time.monotonic()
     snapshot = run_flow(flow, InMemoryStateStore())
     elapsed = time.monotonic() - started
@@ -445,42 +480,6 @@ def test_job_timeout_fails_the_stage() -> None:
     assert snapshot.status is RunStatus.FAILED
     assert "timed out" in (snapshot.stages["s"].jobs["slow"].error or "")
 
-
-def test_stage_deadline_stops_later_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Deterministic clock: the deadline starts at 1000.0, the first job still
-    # sees 1000.0 (50ms left), and by the second job the deadline has passed.
-    ticks = iter([1000.0, 1000.0, 1001.0])
-    monkeypatch.setattr("crawlflow.engine.time.monotonic", lambda: next(ticks, 1001.0))
-
-    def slow(ctx: Any) -> None:
-        ctx.state["slow"] = True
-
-    def later(ctx: Any) -> None:
-        ctx.state["later"] = True
-
-    flow = Flow(
-        name="f",
-        entry=("s",),
-        stages=[
-            Stage(
-                name="s",
-                timeout=0.05,
-                jobs=(
-                    Job(slow, name="slow", required=False),
-                    Job(later, name="later"),
-                ),
-            )
-        ],
-    )
-    snapshot = run_flow(flow, InMemoryStateStore())
-
-    assert snapshot.status is RunStatus.FAILED
-    assert "timed out after 0.05s" in (snapshot.stages["s"].error or "")
-    assert snapshot.stages["s"].jobs["slow"].status is StageStatus.SUCCEEDED
-    assert snapshot.stages["s"].jobs["later"].status is StageStatus.PENDING
-    # a failed stage keeps its work for a resuming retry, not in the run state
-    assert snapshot.state == {}
-    assert snapshot.stages["s"].partial_state == {"slow": True}
 
 
 def test_async_jobs_and_awaitable_results() -> None:
@@ -497,16 +496,13 @@ def test_async_jobs_and_awaitable_results() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(
                     Job(native, name="native", timeout=5.0),
                     Job(wrapped, name="wrapped"),
                 ),
-            )
-        ],
+            ),
     )
     snapshot = run_flow(flow, InMemoryStateStore())
 
@@ -527,14 +523,10 @@ def test_jobs_persist_through_a_store_roundtrip(store: Any) -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(Job(first, name="first"), Job(second, name="second")),
-                retry=RetryPolicy(max_attempts=1),
-            )
-        ],
+            ),
     )
     run_flow(flow, store)
 
@@ -599,14 +591,16 @@ def test_paused_parallel_group_resumes_with_partial_state() -> None:
     store = InMemoryStateStore()
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
-                jobs=(parallel(Job(loop("a"), name="a"), Job(loop("b"), name="b")),),
-                concurrency=2,
-            )
-        ],
+                jobs=(
+                    parallel(
+                        Job(loop("a"), name="a"),
+                        Job(loop("b"), name="b"),
+                        max_workers=2,
+                    ),
+                ),
+            ),
     )
     app = App(store=store, flows=[flow], workers=2)
     app.open()
@@ -653,14 +647,10 @@ def failing_jobs_flow() -> tuple[Flow[Any], dict[str, bool]]:
 
     flow: Flow[Any] = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(Job(first, name="first"), Job(second, name="second")),
-                retry=RetryPolicy(max_attempts=1),
-            )
-        ],
+            ),
     )
     return flow, state
 
@@ -760,7 +750,7 @@ def test_fastapi_retry_mode_parameter() -> None:
     assert store.snapshot(run_id="r1").stages["s"].partial_state is None
 
 
-def test_stage_retry_skips_a_fully_succeeded_group() -> None:
+def test_control_retry_skips_a_fully_succeeded_group() -> None:
     calls = {"left": 0, "right": 0, "bad": 0}
 
     def left(ctx: Any) -> None:
@@ -776,22 +766,26 @@ def test_stage_retry_skips_a_fully_succeeded_group() -> None:
 
     flow = Flow(
         name="f",
-        entry=("s",),
-        stages=[
-            Stage(
+        entry=Stage(
                 name="s",
                 jobs=(
                     parallel(Job(left, name="left"), Job(right, name="right")),
                     Job(bad, name="bad"),
                 ),
-                retry=RetryPolicy(max_attempts=2),
-            )
-        ],
+            ),
     )
-    snapshot = run_flow(flow, InMemoryStateStore())
-
+    store = InMemoryStateStore()
+    first = run_flow(flow, store)
+    assert first.status is RunStatus.FAILED
+    ControlPlane(store=store).retry(run_id="r1", stage="s", mode="unfinished")
+    engine = flow.build(store=store)
+    try:
+        snapshot = engine.resume(run_id="r1")
+    finally:
+        engine.close()
     assert snapshot.status is RunStatus.SUCCEEDED
     assert calls == {"left": 1, "right": 1, "bad": 2}
+
 
 
 def test_stage_to_dict_round_trips_job_details() -> None:
@@ -831,12 +825,12 @@ def test_job_plan_validation_errors() -> None:
 
     with pytest.raises(FlowConfigError, match="requires at least one job"):
         chain("f", Stage(name="s"))
-    with pytest.raises(FlowConfigError, match="Job or ParallelGroup"):
+    with pytest.raises(FlowConfigError, match="Job or JobGroup"):
         chain("f", Stage(name="s", jobs=(42,)))  # type: ignore[arg-type]
-    with pytest.raises(FlowConfigError, match="empty parallel group"):
-        chain("f", Stage(name="s", jobs=(ParallelGroup(jobs=()),)))
+    with pytest.raises(FlowConfigError, match="requires at least one entry"):
+        JobGroup(())
     with pytest.raises(FlowConfigError, match="parallel groups must contain Job"):
-        chain("f", Stage(name="s", jobs=(ParallelGroup(jobs=(lambda ctx: None,)),)))
+        chain("f", Stage(name="s", jobs=(JobGroup((lambda ctx: None,)),)))
     with pytest.raises(FlowConfigError, match="non-empty name"):
         chain("f", Stage(name="s", jobs=(Job(lambda ctx: None, name=""),)))
     with pytest.raises(FlowConfigError, match="duplicate job name"):
@@ -845,27 +839,29 @@ def test_job_plan_validation_errors() -> None:
         chain("f", Stage(name="s", jobs=(Job(lambda ctx: None, name="j", timeout=0),)))
     with pytest.raises(FlowConfigError, match="retry must be a RetryPolicy"):
         chain("f", Stage(name="s", jobs=(Job(lambda ctx: None, name="j", retry="fast"),)))
-    with pytest.raises(FlowConfigError, match="required must be a bool"):
-        chain("f", Stage(name="s", jobs=(Job(lambda ctx: None, name="j", required=1),)))
-    with pytest.raises(FlowConfigError, match="concurrency must be a positive integer"):
-        chain("f", Stage(name="s", jobs=(noop,), concurrency=0))
-    with pytest.raises(FlowConfigError, match="concurrency must be a positive integer"):
-        chain("f", Stage(name="s", jobs=(noop,), concurrency=True))
-    with pytest.raises(FlowConfigError, match="retry_unfinished must be a bool"):
-        chain("f", Stage(name="s", jobs=(noop,), retry_unfinished="yes"))
+    with pytest.raises(FlowConfigError, match="max_workers must be a positive integer"):
+        parallel(noop, max_workers=0)
+    with pytest.raises(FlowConfigError, match="max_workers must be a positive integer"):
+        parallel(noop, max_workers=True)
+    with pytest.raises(FlowConfigError, match="max_workers must be a positive integer"):
+        JobGroup((noop,), max_workers=0)
 
 
 def test_parallel_helper_validation() -> None:
     noop = Job(lambda ctx: None, name="noop")
 
-    with pytest.raises(FlowConfigError, match="at least one job"):
+    with pytest.raises(FlowConfigError, match="at least one entry"):
         parallel()
-    with pytest.raises(FlowConfigError, match="accepts Job instances"):
+    with pytest.raises(FlowConfigError, match="cannot mix Job and Stage"):
         parallel(noop, lambda ctx: None)  # type: ignore[arg-type]
 
     group = parallel(noop)
-    assert isinstance(group, ParallelGroup)
-    assert group.jobs == (noop,)
+    assert isinstance(group, JobGroup)
+    assert group.items == (noop,)
+    assert group.max_workers is None
+
+    capped = parallel(noop, max_workers=2)
+    assert capped.max_workers == 2
 
 
 def test_stage_jobs_sequence_is_stored_as_a_tuple() -> None:
@@ -874,7 +870,9 @@ def test_stage_jobs_sequence_is_stored_as_a_tuple() -> None:
     stage_obj = Stage(name="s", jobs=[noop])
 
     assert isinstance(stage_obj.jobs, tuple)
-    assert stage_obj.iter_jobs() == (noop,)
+    (bound,) = stage_obj.iter_jobs()
+    assert bound is not noop
+    assert bound.name == "noop"
 
 
 def test_single_step_can_be_the_whole_job_plan() -> None:
@@ -883,8 +881,12 @@ def test_single_step_can_be_the_whole_job_plan() -> None:
     single = Stage(name="single", jobs=noop)
     grouped = Stage(name="grouped", jobs=parallel(noop))
 
-    assert single.iter_jobs() == (noop,)
-    assert grouped.iter_jobs() == (noop,)
+    (single_job,) = single.iter_jobs()
+    (grouped_job,) = grouped.iter_jobs()
+    assert single_job.name == "noop"
+    assert grouped_job.name == "noop"
+    assert single_job is not noop
+    assert grouped_job is not noop
 
 
 def test_class_body_parallel_group_can_be_the_job_plan() -> None:
@@ -920,7 +922,9 @@ def test_job_snapshot_defaults() -> None:
     assert repr(Job(lambda ctx: None, name="leaf")) == "Job('leaf')"
 
 
-def test_parallel_group_worker_surfaces_unexpected_errors() -> None:
+def test_parallel_group_worker_surfaces_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def boom(ctx: Any) -> None:
         raise RuntimeError("boom")
 
@@ -930,16 +934,79 @@ def test_parallel_group_worker_surfaces_unexpected_errors() -> None:
     hooks = Hooks()
 
     @hooks.on_error
-    def strict_error(ctx: Any, error: BaseException) -> None:
+    def noisy_error(ctx: Any, error: BaseException) -> None:
         raise error
 
-    hooks.strict = True
     group = parallel(
         Job(boom, name="boom", hooks=hooks),
         Job(other, name="other"),
+        max_workers=2,
     )
-    flow = chain("f", Stage(name="s", jobs=(group,), concurrency=2))
+    stage_obj = Stage(name="s", jobs=(group,))
+    flow = chain("f", stage_obj)
 
     snapshot = run_flow(flow, InMemoryStateStore())
     assert snapshot.status is RunStatus.FAILED
     assert "boom" in (snapshot.stages["s"].error or "")
+
+    engine = flow.build(store=InMemoryStateStore(), run_lease=None)
+    try:
+        engine.create(run_id="r2")
+        attempt = engine_module._StageAttempt(
+            stage=flow.stages[0],
+            working={},
+            jobs={job.name: JobSnapshot(name=job.name) for job in group.items},
+        )
+        services = engine_module._Services(
+            engine, "r2", flow.stages[0], engine_module._RuntimeScope()
+        )
+
+        def unexpected(**kwargs: Any) -> None:
+            raise RuntimeError("unexpected worker failure")
+
+        monkeypatch.setattr(engine, "_run_job", unexpected)
+        with pytest.raises(RuntimeError, match="unexpected worker failure"):
+            engine._run_group(
+                run_id="r2",
+                state=attempt,
+                group=group,
+                services=services,
+                runtime={},
+                attempt=1,
+            )
+    finally:
+        engine.close()
+
+
+def test_parallel_group_worker_stops_on_pause_between_jobs() -> None:
+    store = InMemoryStateStore()
+    control = ControlPlane(store=store)
+
+    def pause_now(ctx: Any) -> None:
+        control.pause(run_id="r1")
+
+    def wait_for_pause(ctx: Any) -> None:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            snap = store.snapshot(run_id="r1")
+            if snap is not None and snap.status is RunStatus.PAUSED:
+                return
+            time.sleep(0.005)
+
+    flow = Flow(
+        name="f",
+        entry=Stage(
+                name="s",
+                jobs=(
+                    parallel(
+                        Job(pause_now, name="a"),
+                        Job(wait_for_pause, name="b"),
+                        max_workers=2,
+                    ),
+                ),
+            ),
+    )
+    snapshot = run_flow(flow, store)
+
+    assert snapshot.status is RunStatus.PAUSED
+    assert snapshot.stages["s"].status is StageStatus.PENDING

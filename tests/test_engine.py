@@ -49,7 +49,7 @@ def test_linear_success_passes_state_and_records_events() -> None:
     assert snapshot.status is RunStatus.SUCCEEDED
     assert snapshot.state == {"n": 4}
     assert snapshot.stages["add"].status is StageStatus.SUCCEEDED
-    assert snapshot.stages["add"].attempts == 1
+    assert snapshot.stages["add"].visits == 1
 
     types = event_types(store, "r1")
     assert types[0] is EventType.RUN_STARTED
@@ -61,25 +61,30 @@ def test_linear_success_passes_state_and_records_events() -> None:
 def test_retry_succeeds_after_transient_failures() -> None:
     attempts = {"count": 0}
 
-    @stage(name="flaky", retry=RetryPolicy(max_attempts=3, backoff=5.0))
     def flaky(ctx: Context[dict[str, Any]]) -> None:
         attempts["count"] += 1
         if attempts["count"] < 3:
             raise RuntimeError("boom")
 
+    item = Stage(
+        name="flaky",
+        jobs=(Job(flaky, name="flaky", retry=RetryPolicy(max_attempts=3, backoff=5.0)),),
+    )
+
     sleeps: list[float] = []
     store = InMemoryStateStore()
-    engine = chain("retry", flaky).build(store=store, sleep=sleeps.append)
+    engine = chain("retry", item).build(store=store, sleep=sleeps.append)
     try:
         snapshot = engine.run(run_id="r1")
     finally:
         engine.close()
 
     assert snapshot.status is RunStatus.SUCCEEDED
-    assert snapshot.stages["flaky"].attempts == 3
+    assert snapshot.stages["flaky"].visits == 1
+    assert snapshot.stages["flaky"].jobs["flaky"].attempts == 3
     assert sleeps == [5.0, 5.0]
     types = event_types(store, "r1")
-    assert types.count(EventType.STAGE_RETRY_SCHEDULED) == 2
+    assert types.count(EventType.JOB_RETRY_SCHEDULED) == 2
 
 
 def test_abort_marks_run_failed_and_discards_partial_state() -> None:
@@ -112,7 +117,6 @@ def test_abort_marks_run_failed_and_discards_partial_state() -> None:
 
 
 def test_on_error_skip_continues_chain() -> None:
-    @stage(name="optional", on_error="skip")
     def optional(ctx: Context[dict[str, Any]]) -> None:
         raise RuntimeError("not critical")
 
@@ -120,26 +124,31 @@ def test_on_error_skip_continues_chain() -> None:
     def final(ctx: Context[dict[str, Any]]) -> None:
         ctx.state["done"] = True
 
+    item = Stage(
+        name="optional",
+        jobs=(Job(optional, name="optional", on_error="skip"),),
+    )
     store = InMemoryStateStore()
-    engine = chain("f", optional, final).build(store=store)
+    engine = chain("f", item, final).build(store=store)
     try:
         snapshot = engine.run(run_id="r1")
     finally:
         engine.close()
 
     assert snapshot.status is RunStatus.SUCCEEDED
-    assert snapshot.stages["optional"].status is StageStatus.SKIPPED
+    assert snapshot.stages["optional"].status is StageStatus.SUCCEEDED
+    assert snapshot.stages["optional"].jobs["optional"].status is StageStatus.FAILED
     assert snapshot.stages["final"].status is StageStatus.SUCCEEDED
     assert snapshot.state == {"done": True}
 
 
-def test_sync_stage_timeout() -> None:
-    @stage(name="slow", timeout=0.05)
+def test_sync_job_timeout() -> None:
     def slow(ctx: Context[dict[str, Any]]) -> None:
         time.sleep(0.5)
 
+    item = Stage(name="slow", jobs=(Job(slow, name="slow", timeout=0.05),))
     store = InMemoryStateStore()
-    engine = chain("f", slow).build(store=store)
+    engine = chain("f", item).build(store=store)
     try:
         started = time.monotonic()
         snapshot = engine.run(run_id="r1")
@@ -172,12 +181,13 @@ def test_async_and_sync_stages_mix() -> None:
     assert snapshot.state == {"first": True, "second": True}
 
 
-def test_async_stage_timeout() -> None:
+def test_async_job_timeout() -> None:
     async def slow(ctx: Context[dict[str, Any]]) -> None:
         await asyncio.sleep(5)
 
+    item = Stage(name="slow", jobs=(Job(slow, name="slow", timeout=0.05),))
     store = InMemoryStateStore()
-    engine = chain("f", stage(name="slow", timeout=0.05)(slow)).build(store=store)
+    engine = chain("f", item).build(store=store)
     try:
         started = time.monotonic()
         snapshot = engine.run(run_id="r1")
@@ -202,7 +212,7 @@ def test_runtime_rebuilt_lazily_on_resume() -> None:
     def open_(ctx: Context[dict[str, Any]]) -> None:
         ctx.acquire("client", make_client)
 
-    @stage(name="parse", retry=RetryPolicy(max_attempts=1))
+    @stage(name="parse")
     def parse(ctx: Context[dict[str, Any]]) -> None:
         assert ctx.acquire("client", make_client)["ok"]
         if failure["now"]:

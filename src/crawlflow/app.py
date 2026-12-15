@@ -1,33 +1,39 @@
 """Unified assembly for long-running hosts.
 
 ``App`` owns the executor, flow registry, worker pool and control plane so
-hosts stop rebuilding that wiring themselves. Events, retries, starts, pause,
-resume and sub-runs all go through the same object.
+hosts stop rebuilding that wiring themselves. Events, retries, starts, pause
+and resume all go through the same object.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .control.core import ConflictError, ControlPlane
-from .errors import FlowConfigError, RunLockedError, RunNotFoundError, SubRunError
+from .control.core import ConflictError, ControlError, ControlPlane
+from .errors import RunLockedError, RunNotFoundError
 from .executor import Executor
 from .flow import Flow
 from .hooks import EventHooks, RunEventListener
+from .log_context import install_log_context_filter
 from .registry import FlowRegistry
-from .state import Command, CommandKind, RunSnapshot, RunStatus, StateStore
+from .state import (
+    Command,
+    CommandKind,
+    EventType,
+    RunEvent,
+    RunSnapshot,
+    RunStatus,
+    StateStore,
+)
 from .worker import run_worker
 
 logger = logging.getLogger("crawlflow.app")
-
-_STOPPED = frozenset(
-    {RunStatus.PAUSED, RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}
-)
 
 
 class App:
@@ -41,10 +47,12 @@ class App:
         workers: int = 4,
         poll_interval: float = 0.2,
         on_event: Sequence[RunEventListener] = (),
-        visible_stages: set[str] | None = None,
         executor: Executor | None = None,
         run_lease: float | None = 30.0,
         strict_events: bool = False,
+        max_active_runs: int | None = None,
+        label_limits: Mapping[str, int] | None = None,
+        log_context: bool = False,
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be >= 1")
@@ -52,6 +60,20 @@ class App:
             raise ValueError("poll_interval must be > 0")
         if run_lease is not None and run_lease <= 0:
             raise ValueError("run_lease must be > 0 or None")
+        if max_active_runs is not None and max_active_runs < 1:
+            raise ValueError("max_active_runs must be >= 1 or None")
+        parsed_limits: dict[str, int] | None = None
+        if label_limits:
+            parsed_limits = {}
+            for spec, limit in label_limits.items():
+                key, sep, value = spec.partition(":")
+                if not sep or not key or not value:
+                    raise ValueError("label limits must use 'key:value' keys")
+                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                    raise ValueError("label limits must be positive integers")
+                parsed_limits[spec] = limit
+        self._max_active_runs = max_active_runs
+        self._label_limits = parsed_limits
         hooks = EventHooks(store, strict=strict_events)
         for listener in on_event:
             hooks.add(listener)
@@ -61,15 +83,15 @@ class App:
         self._registry = FlowRegistry(
             store=hooks,
             executor=self._executor,
-            subrunner=_AppSubRunner(self),
             run_lease=run_lease,
+            defer_retries=True,
         )
         for flow in flows:
             self._registry.add(flow)
         self._control = ControlPlane(
             store=hooks,
-            visible_stages=visible_stages,
-            descendants=self._stage_descendants,
+            admit=self._admit_run,
+            on_terminal=self._close_engine_scope,
         )
         self._workers = workers
         self._poll_interval = poll_interval
@@ -80,6 +102,8 @@ class App:
         self._active: set[str] = set()
         self._active_lock = threading.Lock()
         self._opened = False
+        if log_context:
+            install_log_context_filter()
 
     @property
     def store(self) -> StateStore:
@@ -97,7 +121,7 @@ class App:
         return self._registry.flows()
 
     def open(self) -> App:
-        """Start the worker pool and re-queue runs left running by a crash."""
+        """Start the worker pool, scheduler and crash-recovery loops."""
         with self._lock:
             if self._opened:
                 raise RuntimeError("App is already open")
@@ -105,7 +129,7 @@ class App:
         self._recover_running()
         reaper = threading.Thread(
             target=self._reap_orphans,
-            name="crawlflow-reaper",
+            name="crawlflow-scheduler",
             daemon=True,
         )
         reaper.start()
@@ -147,15 +171,48 @@ class App:
     # ------------------------------------------------------------- lifecycle
 
     def start(
-        self, *, flow: str, run_id: str | None = None, state: dict[str, Any] | None = None
+        self,
+        *,
+        flow: str,
+        run_id: str | None = None,
+        state: dict[str, Any] | None = None,
+        labels: Mapping[str, str] | None = None,
+        priority: int = 0,
+        delay: float = 0.0,
     ) -> RunSnapshot:
         """Create a run and enqueue its execution; returns immediately."""
         self._require_open()
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise ValueError("priority must be an integer")
+        if delay < 0:
+            raise ValueError("delay must be >= 0")
+        normalized_labels = _normalize_labels(labels)
         resolved = run_id if run_id is not None else uuid.uuid4().hex[:12]
         engine = self._registry.engine(flow)
-        snapshot = engine.create(run_id=resolved, initial_state=state)
-        self._store.enqueue_command(run_id=resolved, kind=CommandKind.START)
-        return snapshot
+        use_admission = (
+            self._max_active_runs is not None or self._label_limits is not None
+        )
+        initial_status = (
+            RunStatus.QUEUED if (use_admission or delay > 0) else RunStatus.RUNNING
+        )
+        snapshot = engine.create(
+            run_id=resolved,
+            initial_state=state,
+            status=initial_status,
+            labels=normalized_labels,
+            priority=priority,
+        )
+        due_at = None if delay <= 0 else time.time() + delay
+        self._store.enqueue_command(
+            run_id=resolved,
+            kind=CommandKind.START,
+            due_at=due_at,
+            priority=priority,
+        )
+        if initial_status is RunStatus.QUEUED and delay <= 0:
+            self._admit_run(resolved)
+        latest = self._store.snapshot(run_id=resolved)
+        return latest if latest is not None else snapshot
 
     def resume(self, *, run_id: str) -> RunSnapshot:
         """Re-queue a paused or cancelled run for execution."""
@@ -169,67 +226,94 @@ class App:
         self._control.resume(run_id=run_id)
         return self._store.snapshot(run_id=run_id) or snapshot
 
-    def router(self, *, prefix: str = "/runs") -> Any:
-        """FastAPI router with control-plane routes, start and flow listing."""
+    def router(
+        self, *, prefix: str = "/runs", ui_prefix: str | None = "/ui"
+    ) -> Any:
+        """FastAPI router with control-plane routes, start, flows and the console."""
         from .control.fastapi import build_app_router
 
-        return build_app_router(app=self, prefix=prefix)
-
-    # --------------------------------------------------------------- sub-runs
-
-    def create_child(
-        self,
-        *,
-        parent_run_id: str,
-        flow: str,
-        state: dict[str, Any],
-        run_id: str | None,
-    ) -> str:
-        engine = self._registry.engine(flow)
-        resolved = run_id if run_id is not None else uuid.uuid4().hex[:12]
-        engine.create(run_id=resolved, initial_state=state, parent_run_id=parent_run_id)
-        return resolved
-
-    def execute_child(self, run_id: str) -> None:
-        snapshot = self._store.snapshot(run_id=run_id)
-        if snapshot is None:
-            raise RunNotFoundError(f"run {run_id!r} not found")
-        self._registry.engine(snapshot.flow_name).resume(run_id=run_id)
-
-    def wait_for_children(
-        self,
-        *,
-        run_ids: Sequence[str],
-        abort: Callable[[], bool],
-        timeout: float | None = None,
-    ) -> None:
-        deadline = None if timeout is None else time.monotonic() + timeout
-        for run_id in run_ids:
-
-            def poll(child_id: str = run_id) -> bool:
-                status = self._store.run_status(run_id=child_id)
-                return status is None or status in _STOPPED
-
-            remaining = (
-                None if deadline is None else max(0.0, deadline - time.monotonic())
-            )
-            if not self._executor.wait_stopped(
-                run_id, poll, timeout=remaining, abort=abort
-            ):
-                if abort():
-                    return
-                raise SubRunError(
-                    f"timed out after {timeout}s waiting for sub-runs {list(run_ids)}"
-                )
+        return build_app_router(app=self, prefix=prefix, ui_prefix=ui_prefix)
 
     # -------------------------------------------------------------- internals
 
-    def _stage_descendants(self, flow_name: str, stage: str) -> Sequence[str]:
+    def _admit_run(self, run_id: str) -> bool:
+        admitted = self._store.try_admit_run(
+            run_id=run_id,
+            active_limit=self._max_active_runs,
+            label_limits=self._label_limits,
+        )
+        if not admitted:
+            return False
+        snapshot = self._store.snapshot(run_id=run_id, include_state=False)
+        if snapshot is not None and not any(
+            record.visits for record in snapshot.stages.values()
+        ):
+            self._store.append_event(
+                event=RunEvent(
+                    run_id=run_id,
+                    seq=0,
+                    type=EventType.RUN_STARTED,
+                    at=time.time(),
+                    stage=None,
+                    data={},
+                )
+            )
+        return True
+
+    def _dispatch_queued(self) -> None:
+        due_now = time.time()
         try:
-            engine = self._registry.engine(flow_name)
-        except FlowConfigError:
-            return ()
-        return tuple(engine.flow.descendants(stage))
+            queued = self._store.runs(status=RunStatus.QUEUED, limit=1000)
+        except Exception:
+            logger.exception("failed to scan queued runs")
+            return
+        queued.sort(key=lambda item: (-item.priority, item.created_at))
+        for summary in queued:
+            try:
+                due = self._store.next_pending_due(run_id=summary.run_id)
+                if due is None or due > due_now:
+                    continue
+                self._admit_run(summary.run_id)
+            except Exception:
+                logger.exception("failed to admit queued run %s", summary.run_id)
+
+    def _expire_waits(self) -> None:
+        now = time.time()
+        try:
+            waiting = self._store.runs(status=RunStatus.WAITING, limit=1000)
+        except Exception:
+            logger.exception("failed to scan waiting runs")
+            return
+        for summary in waiting:
+            try:
+                snapshot = self._store.snapshot(run_id=summary.run_id)
+                if snapshot is None:
+                    continue
+                for item in snapshot.waits:
+                    if item.deadline is None or item.deadline > now:
+                        continue
+                    if self._store.pending_signals(
+                        run_id=summary.run_id, name=item.name
+                    ):
+                        continue
+                    with contextlib.suppress(ControlError, ConflictError):
+                        self._control.expire_wait(
+                            run_id=summary.run_id,
+                            name=item.name,
+                            deadline=item.deadline,
+                        )
+                    break
+            except Exception:
+                logger.exception("failed to expire waits for %s", summary.run_id)
+
+    def _close_engine_scope(self, run_id: str) -> None:
+        try:
+            snapshot = self._store.snapshot(run_id=run_id, include_state=False)
+            if snapshot is None:
+                return
+            self._registry.engine(snapshot.flow_name).close_run_scope(run_id)
+        except Exception:
+            logger.exception("could not close run scope for %s", run_id)
 
     def _recover_running(self) -> None:
         """Re-queue RUNNING runs whose owner vanished (lease expired or released)."""
@@ -243,6 +327,8 @@ class App:
             try:
                 if self._store.run_owner(run_id=summary.run_id) is not None:
                     continue
+                if self._store.next_pending_due(run_id=summary.run_id) is not None:
+                    continue
                 self._store.enqueue_command(
                     run_id=summary.run_id, kind=CommandKind.START
                 )
@@ -255,6 +341,8 @@ class App:
     def _reap_orphans(self) -> None:
         while not self._stop.wait(self._recover_interval):
             self._recover_running()
+            self._dispatch_queued()
+            self._expire_waits()
 
     def _execute(self, command: Command) -> None:
         with self._active_lock:
@@ -298,32 +386,16 @@ class App:
             raise RuntimeError("App is not open; call open() first")
 
 
-class _AppSubRunner:
-    """Adapts :class:`App` to the engine's ``SubRunner`` protocol."""
-
-    def __init__(self, app: App) -> None:
-        self._app = app
-
-    def create_child(
-        self,
-        *,
-        parent_run_id: str,
-        flow: str,
-        state: dict[str, Any],
-        run_id: str | None,
-    ) -> str:
-        return self._app.create_child(
-            parent_run_id=parent_run_id, flow=flow, state=state, run_id=run_id
-        )
-
-    def execute(self, run_id: str) -> None:
-        self._app.execute_child(run_id)
-
-    def wait(
-        self,
-        *,
-        run_ids: Sequence[str],
-        abort: Callable[[], bool],
-        timeout: float | None = None,
-    ) -> None:
-        self._app.wait_for_children(run_ids=run_ids, abort=abort, timeout=timeout)
+def _normalize_labels(labels: Mapping[str, str] | None) -> dict[str, str]:
+    if labels is None:
+        return {}
+    if not isinstance(labels, Mapping):
+        raise ValueError("labels must be a mapping of strings to strings")
+    normalized: dict[str, str] = {}
+    for key, value in labels.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("label keys must be non-empty strings")
+        if not isinstance(value, str):
+            raise ValueError("label values must be strings")
+        normalized[key] = value
+    return normalized

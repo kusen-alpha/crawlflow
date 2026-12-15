@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping
 from typing import Any, TypedDict
 
 from ..errors import CrawlflowError, SnapshotConflictError, StateSerializationError
@@ -19,10 +19,19 @@ from ..state import (
     StageSnapshot,
     StageStatus,
     StateStore,
+    WaitRecord,
 )
 
 _MAX_LIMIT = 1000
 _RETRY_MODES = (None, "unfinished", "all")
+
+
+class WaitPayload(TypedDict):
+    stage: str
+    job: str | None
+    name: str
+    deadline: float | None
+    created_at: float
 
 
 class RunSummaryPayload(TypedDict):
@@ -32,7 +41,8 @@ class RunSummaryPayload(TypedDict):
     created_at: float
     updated_at: float
     error: str | None
-    parent_run_id: str | None
+    labels: dict[str, str]
+    priority: int
 
 
 class JobPayload(TypedDict):
@@ -47,7 +57,6 @@ class JobPayload(TypedDict):
 class StagePayload(TypedDict):
     name: str
     status: str
-    attempts: int
     visits: int
     started_at: float | None
     finished_at: float | None
@@ -74,6 +83,8 @@ class CommandPayload(TypedDict):
     claimed_by: str | None
     done_at: float | None
     result: str | None
+    due_at: float
+    priority: int
 
 
 class RunDetailPayload(TypedDict):
@@ -83,10 +94,12 @@ class RunDetailPayload(TypedDict):
     created_at: float
     updated_at: float
     error: str | None
-    parent_run_id: str | None
     state: dict[str, Any]
     version: int
     stages: list[StagePayload]
+    labels: dict[str, str]
+    priority: int
+    waits: list[WaitPayload]
 
 
 class ControlError(CrawlflowError):
@@ -108,31 +121,29 @@ class ConflictError(ControlError):
 
 
 class ControlPlane:
-    """Read-only views over runs plus pause, resume, retry, cancel and inject.
-
-    ``visible_stages`` disables HTTP exposure per stage. Execution is
-    unaffected: a hidden stage still runs. ``descendants`` resolves which
-    stages a retry or loop must also reset; without it only the stage itself
-    is reset.
-    """
+    """Read-only views over runs plus pause, resume, retry, cancel and inject."""
 
     def __init__(
         self,
         *,
         store: StateStore,
-        visible_stages: set[str] | None = None,
         clock: Callable[[], float] = time.time,
-        descendants: Callable[[str, str], Sequence[str]] | None = None,
+        admit: Callable[[str], bool] | None = None,
+        on_terminal: Callable[[str], None] | None = None,
     ) -> None:
         self._store = store
-        self._visible = None if visible_stages is None else set(visible_stages)
         self._clock = clock
-        self._descendants = descendants
+        self._admit = admit
+        self._on_terminal = on_terminal
 
     # ------------------------------------------------------------- queries
 
     def runs(
-        self, *, status: str | None = None, limit: int = 50
+        self,
+        *,
+        status: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int = 50,
     ) -> list[RunSummaryPayload]:
         _check_limit(limit)
         run_status: RunStatus | None = None
@@ -141,7 +152,15 @@ class ControlPlane:
                 run_status = RunStatus(status)
             except ValueError as error:
                 raise ControlError(f"invalid run status {status!r}") from error
-        summaries = self._store.runs(status=run_status, limit=limit)
+        if labels is not None:
+            if not isinstance(labels, Mapping) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in labels.items()
+            ):
+                raise ControlError("labels must map strings to strings")
+            summaries = self._store.runs(status=run_status, labels=labels, limit=limit)
+        else:
+            summaries = self._store.runs(status=run_status, limit=limit)
         return [_summary_payload(summary) for summary in summaries]
 
     def run(self, *, run_id: str) -> RunDetailPayload:
@@ -153,10 +172,12 @@ class ControlPlane:
             created_at=snapshot.created_at,
             updated_at=snapshot.updated_at,
             error=snapshot.error,
-            parent_run_id=snapshot.parent_run_id,
             state=snapshot.state,
             version=snapshot.version,
             stages=self._stage_payloads(snapshot),
+            labels=dict(snapshot.labels),
+            priority=snapshot.priority,
+            waits=[_wait_payload(item) for item in snapshot.waits],
         )
 
     def stages(self, *, run_id: str) -> list[StagePayload]:
@@ -171,16 +192,12 @@ class ControlPlane:
         timeline = self._store.events(run_id=run_id, after_seq=after_seq, limit=limit)
         return [_event_payload(event) for event in timeline]
 
-    def children(self, *, run_id: str) -> list[RunSummaryPayload]:
-        self._require_exists(run_id)
-        return [_summary_payload(child) for child in self._store.children(run_id=run_id)]
-
     # -------------------------------------------------------- interventions
 
     def retry(
         self, *, run_id: str, stage: str, mode: str | None = None
     ) -> CommandPayload:
-        """Reset a failed/skipped stage (and its downstream) and re-queue the run.
+        """Reset a failed stage and re-queue the run.
 
         ``mode="unfinished"`` (the default) keeps succeeded jobs and their
         persisted working state; ``mode="all"`` discards both and reruns the
@@ -194,28 +211,32 @@ class ControlPlane:
         self._require_stage(snapshot, stage)
         self._require_not_owned(run_id)
         record = snapshot.stages[stage]
-        if record.status not in (StageStatus.FAILED, StageStatus.SKIPPED):
+        if record.status is not StageStatus.FAILED:
             raise ConflictError(
-                f"stage {stage!r} is {record.status.value}, only failed or skipped stages retry"
+                f"stage {stage!r} is {record.status.value}, only failed stages retry"
             )
 
         def mutate(current: RunSnapshot) -> None:
-            for name in self._reset_set(current.flow_name, stage):
-                target = current.stages[name]
-                if target.status is StageStatus.RUNNING:
-                    continue
-                target.status = StageStatus.PENDING
-                target.finished_at = None
-                target.error = None
-                self._reset_jobs(target, full=name == stage and mode == "all")
-            current.status = RunStatus.RUNNING
+            target = current.stages[stage]
+            target.status = StageStatus.PENDING
+            target.finished_at = None
+            target.error = None
+            self._reset_jobs(target, full=mode == "all")
+            current.status = (
+                RunStatus.QUEUED if self._admit is not None else RunStatus.RUNNING
+            )
             current.error = None
 
         snapshot = self._save_with_retry(run_id, mutate)
         command = self._store.enqueue_command(
-            run_id=run_id, stage=stage, kind=CommandKind.START
+            run_id=run_id,
+            stage=stage,
+            kind=CommandKind.START,
+            priority=snapshot.priority,
         )
         self._record_command(run_id, stage, command)
+        if self._admit is not None:
+            self._admit(run_id)
         return _command_payload(command)
 
     @staticmethod
@@ -254,13 +275,81 @@ class ControlPlane:
         return snapshot
 
     def cancel(self, *, run_id: str) -> RunSummaryPayload:
-        """Cancel a running or paused run; this is terminal for the run."""
+        """Cancel a queued, running, waiting or paused run."""
         return self._transition(
             run_id,
-            allowed=(RunStatus.RUNNING, RunStatus.PAUSED),
+            allowed=(
+                RunStatus.QUEUED,
+                RunStatus.RUNNING,
+                RunStatus.WAITING,
+                RunStatus.PAUSED,
+            ),
             target=RunStatus.CANCELLED,
             event=EventType.RUN_CANCELLED,
+            notify_terminal=True,
         )
+
+    def signal(
+        self, *, run_id: str, name: str, payload: Any = None
+    ) -> RunSummaryPayload:
+        if not isinstance(name, str) or not name:
+            raise ControlError("signal name must be a non-empty string")
+        snapshot = self._require_snapshot(run_id)
+        if snapshot.status in (
+            RunStatus.SUCCEEDED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+        ):
+            raise ConflictError(f"cannot signal a {snapshot.status.value} run")
+        try:
+            record = self._store.add_signal(run_id=run_id, name=name, payload=payload)
+        except StateSerializationError as error:
+            raise ControlError(str(error)) from error
+        except CrawlflowError as error:
+            raise NotFoundError(str(error)) from error
+        self._store.append_event(
+            event=RunEvent(
+                run_id=run_id,
+                seq=0,
+                type=EventType.SIGNAL_RECEIVED,
+                at=self._clock(),
+                stage=None,
+                data={"name": name, "signal_id": record.id},
+            )
+        )
+        if snapshot.status is RunStatus.WAITING and any(
+            item.name == name for item in snapshot.waits
+        ):
+            self._wake_waiting(
+                run_id=run_id,
+                name=name,
+                reason="signal",
+                clear_waits=True,
+            )
+        return self._summary_of(run_id)
+
+    def expire_wait(
+        self, *, run_id: str, name: str, deadline: float
+    ) -> RunSummaryPayload | None:
+        snapshot = self._require_snapshot(run_id)
+        if snapshot.status is not RunStatus.WAITING:
+            return None
+        if self._store.pending_signals(run_id=run_id, name=name):
+            return None
+        if not any(
+            item.name == name and item.deadline is not None and item.deadline <= deadline
+            for item in snapshot.waits
+        ):
+            return None
+        if self._clock() < deadline:
+            return None
+        self._wake_waiting(
+            run_id=run_id,
+            name=name,
+            reason="timeout",
+            clear_waits=False,
+        )
+        return self._summary_of(run_id)
 
     def inject(
         self,
@@ -299,6 +388,65 @@ class ControlPlane:
 
     # ------------------------------------------------------------ internals
 
+    def _summary_of(self, run_id: str) -> RunSummaryPayload:
+        snapshot = self._require_snapshot(run_id)
+        return _summary_payload(snapshot.summary())
+
+    def _wake_waiting(
+        self, *, run_id: str, name: str, reason: str, clear_waits: bool
+    ) -> None:
+        should_emit = False
+        snapshot = self._require_snapshot(run_id)
+        for _ in range(3):
+            snapshot = self._require_snapshot(run_id)
+            if snapshot.status is not RunStatus.WAITING:
+                return
+            snapshot.status = (
+                RunStatus.QUEUED if self._admit is not None else RunStatus.RUNNING
+            )
+            if clear_waits:
+                snapshot.waits = [
+                    item for item in snapshot.waits if item.name != name
+                ]
+            snapshot.updated_at = self._clock()
+            try:
+                self._store.save_snapshot(
+                    snapshot=snapshot, expected_version=snapshot.version
+                )
+            except SnapshotConflictError:
+                continue
+            should_emit = True
+            break
+        if not should_emit:
+            raise ConflictError(f"run {run_id!r} is being modified concurrently")
+        self._store.append_event(
+            event=RunEvent(
+                run_id=run_id,
+                seq=0,
+                type=EventType.RUN_RESUMED,
+                at=self._clock(),
+                stage=None,
+                data={"reason": reason, "signal": name},
+            )
+        )
+        if reason == "timeout":
+            self._store.append_event(
+                event=RunEvent(
+                    run_id=run_id,
+                    seq=0,
+                    type=EventType.WAIT_TIMEOUT,
+                    at=self._clock(),
+                    stage=None,
+                    data={"name": name},
+                )
+            )
+        command = self._store.enqueue_command(
+            run_id=run_id, kind=CommandKind.START, priority=snapshot.priority
+        )
+        self._record_command(run_id, None, command)
+        if self._admit is not None:
+            self._admit(run_id)
+
     def _transition(
         self,
         run_id: str,
@@ -307,6 +455,7 @@ class ControlPlane:
         target: RunStatus,
         event: EventType,
         require_idle: bool = False,
+        notify_terminal: bool = False,
     ) -> RunSummaryPayload:
         for _ in range(3):
             snapshot = self._require_snapshot(run_id)
@@ -316,7 +465,6 @@ class ControlPlane:
                 raise ConflictError(
                     f"cannot move a {snapshot.status.value} run to {target.value}"
                 )
-            previous = snapshot.status
             snapshot.status = target
             snapshot.updated_at = self._clock()
             try:
@@ -325,40 +473,23 @@ class ControlPlane:
                 )
             except SnapshotConflictError:
                 continue
-            self._store.append_event(
-                event=RunEvent(
-                    run_id=run_id, seq=0, type=event, at=self._clock(), stage=None, data={}
-                )
+            event_data = (
+                {"reason": "manual"} if event is EventType.RUN_RESUMED else {}
             )
-            self._cascade(run_id, previous, target)
-            return _summary_payload(snapshot.summary())
-        raise ConflictError(f"run {run_id!r} is being modified concurrently")
-
-    def _cascade(self, run_id: str, previous: RunStatus, target: RunStatus) -> None:
-        """Apply the same pause/resume/cancel to direct children, recursively."""
-        for child in self._store.children(run_id=run_id):
-            snapshot = self._store.snapshot(run_id=child.run_id)
-            if snapshot is None or snapshot.status is not previous:
-                continue
-            snapshot.status = target
-            snapshot.updated_at = self._clock()
-            try:
-                self._store.save_snapshot(
-                    snapshot=snapshot, expected_version=snapshot.version
-                )
-            except SnapshotConflictError:
-                continue
             self._store.append_event(
                 event=RunEvent(
-                    run_id=child.run_id,
+                    run_id=run_id,
                     seq=0,
-                    type=_CASCADE_EVENT[target],
+                    type=event,
                     at=self._clock(),
                     stage=None,
-                    data={"parent_run_id": run_id},
+                    data=event_data,
                 )
             )
-            self._cascade(child.run_id, previous, target)
+            if notify_terminal and self._on_terminal is not None:
+                self._on_terminal(run_id)
+            return _summary_payload(snapshot.summary())
+        raise ConflictError(f"run {run_id!r} is being modified concurrently")
 
     def _save_with_retry(
         self,
@@ -384,11 +515,6 @@ class ControlPlane:
                     ) from None
         raise ConflictError(f"run {run_id!r} is being modified concurrently")
 
-    def _reset_set(self, flow_name: str, stage: str) -> set[str]:
-        if self._descendants is None:
-            return {stage}
-        return {stage, *self._descendants(flow_name, stage)}
-
     def _record_command(self, run_id: str, stage: str | None, command: Command) -> None:
         self._store.append_event(
             event=RunEvent(
@@ -402,11 +528,7 @@ class ControlPlane:
         )
 
     def _stage_payloads(self, snapshot: RunSnapshot) -> list[StagePayload]:
-        return [
-            _stage_payload(stage)
-            for name, stage in snapshot.stages.items()
-            if self._is_visible(name)
-        ]
+        return [_stage_payload(stage) for stage in snapshot.stages.values()]
 
     def _require_snapshot(self, run_id: str) -> RunSnapshot:
         snapshot = self._store.snapshot(run_id=run_id)
@@ -426,20 +548,8 @@ class ControlPlane:
             )
 
     def _require_stage(self, snapshot: RunSnapshot, stage: str) -> None:
-        if not self._is_visible(stage):
-            raise NotFoundError(f"stage {stage!r} is not exposed")
         if stage not in snapshot.stages:
             raise NotFoundError(f"stage {stage!r} does not exist in run {snapshot.run_id!r}")
-
-    def _is_visible(self, stage: str) -> bool:
-        return self._visible is None or stage in self._visible
-
-
-_CASCADE_EVENT = {
-    RunStatus.PAUSED: EventType.RUN_PAUSED,
-    RunStatus.RUNNING: EventType.RUN_RESUMED,
-    RunStatus.CANCELLED: EventType.RUN_CANCELLED,
-}
 
 
 def _expect_version(actual: int, expected: int | None) -> None:
@@ -460,7 +570,17 @@ def _summary_payload(summary: RunSummary) -> RunSummaryPayload:
         "created_at": summary.created_at,
         "updated_at": summary.updated_at,
         "error": summary.error,
-        "parent_run_id": summary.parent_run_id,
+        "labels": dict(summary.labels),
+        "priority": summary.priority,
+    }
+
+def _wait_payload(wait: WaitRecord) -> WaitPayload:
+    return {
+        "stage": wait.stage,
+        "job": wait.job,
+        "name": wait.name,
+        "deadline": wait.deadline,
+        "created_at": wait.created_at,
     }
 
 
@@ -468,7 +588,6 @@ def _stage_payload(stage: StageSnapshot) -> StagePayload:
     return {
         "name": stage.name,
         "status": stage.status.value,
-        "attempts": stage.attempts,
         "visits": stage.visits,
         "started_at": stage.started_at,
         "finished_at": stage.finished_at,
@@ -510,4 +629,6 @@ def _command_payload(command: Command) -> CommandPayload:
         "claimed_by": command.claimed_by,
         "done_at": command.done_at,
         "result": command.result,
+        "due_at": command.due_at,
+        "priority": command.priority,
     }

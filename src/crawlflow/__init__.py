@@ -1,11 +1,10 @@
-"""crawlflow: an embeddable, event-flow engine for ordered, parallel pipelines.
+"""crawlflow: an embeddable event-flow engine for ordered pipelines.
 
-A flow is a validated DAG of stages sharing one :class:`Context`. Execution
-order comes from each stage's ``next_stages`` (and the flow's ``entry``). Run
-state lives in a pluggable
-:class:`StateStore`, so runs can be
-paused, inspected, resumed in another process and fanned out into sub-runs. An
-optional control plane exposes all of that over HTTP.
+A flow is an ordered sequence of stages sharing one :class:`Context`. Stages
+run in declaration order; each stage is an ordered plan of jobs with optional
+parallel groups. Run state lives in a pluggable :class:`StateStore`, so runs
+can be paused, inspected, resumed in another process and waited on signals.
+An optional control plane exposes all of that over HTTP.
 """
 
 from __future__ import annotations
@@ -17,9 +16,9 @@ from .coordinator import Coordinator, Policy
 from .engine import Engine
 from .errors import (
     CommandError,
-    ContractError,
     CrawlflowError,
     FlowConfigError,
+    ProcessExecutionError,
     RunExistsError,
     RunInterrupted,
     RunLockedError,
@@ -27,18 +26,26 @@ from .errors import (
     SnapshotConflictError,
     StageTimeoutError,
     StateSerializationError,
-    SubRunError,
+    WaitTimeoutError,
 )
 from .executor import Executor
 from .flow import Flow
+from .log_context import (
+    LogContextFilter,
+    current_log_context,
+    install_log_context_filter,
+    log_context,
+)
 from .stage import (
+    Backend,
     FunctionStage,
     Hooks,
     Job,
+    JobGroup,
     OnError,
-    ParallelGroup,
     RetryPolicy,
     Stage,
+    StageGroup,
     as_stage,
     job,
     parallel,
@@ -56,17 +63,20 @@ from .state import (
     RunSnapshot,
     RunStatus,
     RunSummary,
+    SignalRecord,
     StageSnapshot,
     StageStatus,
     StateStore,
+    WaitRecord,
 )
 from .stores.memory import InMemoryStateStore
 from .stores.sqlite import SQLiteStateStore
 
-__version__ = "0.5.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "App",
+    "Backend",
     "Codec",
     "Command",
     "CommandError",
@@ -74,7 +84,6 @@ __all__ = [
     "CommandStatus",
     "ConflictError",
     "Context",
-    "ContractError",
     "ControlError",
     "ControlPlane",
     "Coordinator",
@@ -88,12 +97,14 @@ __all__ = [
     "Hooks",
     "InMemoryStateStore",
     "Job",
+    "JobGroup",
     "JobSnapshot",
     "JsonCodec",
+    "LogContextFilter",
     "NotFoundError",
     "OnError",
-    "ParallelGroup",
     "Policy",
+    "ProcessExecutionError",
     "RetryPolicy",
     "RunEvent",
     "RunExistsError",
@@ -104,15 +115,21 @@ __all__ = [
     "RunStatus",
     "RunSummary",
     "SQLiteStateStore",
+    "SignalRecord",
     "SnapshotConflictError",
     "Stage",
+    "StageGroup",
     "StageSnapshot",
     "StageStatus",
     "StageTimeoutError",
     "StateSerializationError",
     "StateStore",
-    "SubRunError",
+    "WaitRecord",
+    "WaitTimeoutError",
     "as_stage",
+    "current_log_context",
+    "install_log_context_filter",
+    "log_context",
     "job",
     "parallel",
     "stage",

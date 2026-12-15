@@ -28,17 +28,35 @@ store = SQLiteStateStore(path="runs.db")           # 落盘、WAL、跨进程
 | `save_snapshot(snapshot=, expected_version=)` | CAS 写入；版本不符抛 `SnapshotConflictError`，运行不存在抛 `RunNotFoundError` |
 | `append_event(event=)` | 追加事件，返回带递增 `seq` 的事件 |
 | `events(run_id=, after_seq=, limit=)` | 按游标拉取事件，`limit` 在存储层截断 |
-| `runs(status=, limit=)` | 运行摘要列表，按 `updated_at` 倒序 |
-| `children(run_id=)` | 直接子 Run 摘要 |
+| `runs(status=, labels=, limit=)` | 运行摘要列表，按 `updated_at` 倒序；`labels` 为 `Mapping[str,str]` 全部精确匹配，摘要含 `labels`/`priority` |
 | `check_state(state=)` | 校验状态可被 codec 编码；不可编码抛 `StateSerializationError` |
-| `enqueue_command(run_id=, stage=, kind=)` | 入队指令；同 run/stage/kind 已有待处理指令时返回已有的 |
-| `claim_command(worker_id=)` | 认领最早的一条待处理指令，无则返回 `None` |
+| `enqueue_command(run_id=, stage=, kind=, due_at=, priority=)` | 入队指令；同 run/stage/kind 已有 **pending** 指令时返回已有的；`due_at` 默认当前时间，`priority` 默认 0 |
+| `claim_command(worker_id=, now=)` | 认领最早到期（`due_at <= now`）且所属 Run 为 `running` 的 `pending` 指令；同条件按 `priority` 降序、`due_at`/`created_at`/`id` 升序；无则返回 `None` |
+| `next_pending_due(run_id=)` | 该 Run 最早的 `pending` 指令 `due_at`，无则 `None` |
+| `has_open_command(run_id=)` | 是否存在 `pending`/`claimed` 指令 |
+| `try_admit_run(run_id=, active_limit=, label_limits=, now=)` | 原子判断并迁移 `queued -> running`：当前 `running` 数达到 `active_limit` 或匹配 `label_limits` 上限时返回 `False` |
+| `add_signal(run_id=, name=, payload=)` | 持久化信号（默认 `pending`）；负载按 codec 校验，不可序列化抛 `StateSerializationError`，Run 不存在抛 `RunNotFoundError` |
+| `pending_signals(run_id=, name=)` | 按 `(created_at, id)` 返回待消费信号；`name=None` 返回该 Run 全部待消费信号 |
+| `ack_signals(signal_ids=)` | 把指定待消费信号置为 `acked` 并写 `acked_at`；未知或非 pending id 为空操作 |
 | `renew_command(command_id=, worker_id=)` | 续租；成功返回 `True` |
 | `complete_command(command_id=, result=, worker_id=)` | 标记完成；指令不存在、已非 `claimed` 或归属不符抛 `CommandError` |
 | `claim_run(run_id=, owner=, lease=)` | 认领运行租约；已有未过期且非本 owner 时返回 `False` |
 | `renew_run(run_id=, owner=, lease=)` | 续租；必须仍是该 owner |
 | `release_run(run_id=, owner=)` | 释放运行租约 |
 | `run_owner(run_id=)` | 当前有效租约持有者，否则 `None` |
+
+协议还暴露只读属性 `command_lease`；0.7 的运行模型没有父子运行关系，协议不包含按父子关系查询的方法。
+`EventHooks` 包装器转发上述全部协议方法。
+
+快照字段：
+
+- `RunSnapshot`：`run_id`、`flow_name`、`status`、`version`、`created_at`、`updated_at`、`stages`、`state`、`error`、`labels`、`priority`、`waits`（`list[WaitRecord]`）；没有父子关系字段。
+- `RunSummary`：`run_id`、`flow_name`、`status`、`created_at`、`updated_at`、`error`、`labels`、`priority`。
+- `StageSnapshot`：`name`、`status`、`visits`、`started_at`、`finished_at`、`error`、`jobs`、`partial_state`；**没有** Stage 级 `attempts`/`retry_at`/`retry_attempt` 字段。
+- `JobSnapshot`：`name`、`status`、`attempts`、`started_at`、`finished_at`、`error`、`retry_at`、`retry_attempt`（Job 级的重试与续跑信息保存在这里）。
+- `StageStatus` 只有 `pending`、`running`、`succeeded`、`failed`；失败但按 Job 级 `on_error="skip"` 继续的 Job 仍记在 `JobSnapshot` 中，Stage 可以成功。
+
+`RunEvent` 仍是独立事件表；`snapshot(include_state=False)` 跳过 `state` 读取但包含摘要字段。
 
 自定义后端需要实现上表的全部方法与 `command_lease` 属性；若只是加日志、指标或审计，可包装现有 store：
 
@@ -78,6 +96,24 @@ if claimed is not None:
     store.complete_command(command_id=claimed.id, result="ok", worker_id="w1")
 ```
 
+## 事件类型
+
+`EventType` 覆盖运行生命周期、干预、Stage、Job 与指令：
+
+| 类别 | 事件 |
+| --- | --- |
+| 运行生命周期 | `run_queued`、`run_started`、`run_resumed`、`run_waiting`、`run_succeeded`、`run_failed`、`run_paused`、`run_cancelled` |
+| 等待与干预 | `signal_received`、`wait_timeout`、`state_injected`、`cleanup_failed`、`custom` |
+| Stage | `stage_started`、`stage_succeeded`、`stage_failed` |
+| Job | `job_started`、`job_finished`、`job_failed`、`job_retry_scheduled` |
+| 指令 | `command_enqueued`、`command_claimed`、`command_done` |
+
+事件 `data` 要点：Stage 开始/成功事件带 `{"visit": N}`，`stage_failed` 带 `{"error": ...}`；Job 开始/结束事件带
+`{"job", "attempt", "on_error"}`（`job_failed` 另带 `error`，中断时带 `interrupted: true`；
+`job_retry_scheduled` 另带 `error`、`backoff`）；`signal_received` 带 `{"name", "signal_id"}`；
+`wait_timeout` 带 `{"name"}`；`state_injected` 带 `{"keys"}`；`cleanup_failed` 带 `{"key", "error"}`；
+`custom` 带 `{"name", "payload"}`。0.7 的事件数据不包含父子运行标识。
+
 ## 快照与 CAS
 
 ```python
@@ -93,27 +129,30 @@ version = store.save_snapshot(snapshot=snapshot, expected_version=snapshot.versi
 
 ```text
 runs         (run_id PK, flow_name, status, version, created_at, updated_at,
-              state, error, parent_run_id)
-run_stages   (run_id, name, PK(run_id,name), status, attempts, visits,
+              state, error, labels, priority, waits)
+run_stages   (run_id, name, PK(run_id,name), status, visits,
               started_at, finished_at, error, jobs, partial_state)
 events       (run_id, seq, PK(run_id,seq), type, at, stage, data)
 commands     (id PK, run_id, stage, status, created_at, claimed_at,
-              claimed_by, done_at, result, kind)
+              claimed_by, done_at, result, kind, due_at, priority)
 run_leases   (run_id PK, owner, expires_at)
+run_signals  (id PK, run_id, name, payload, created_at, status, acked_at)
 ```
 
 索引：`idx_commands_status(status, created_at, id)`、`idx_runs_status(status, updated_at)`、
-`idx_runs_parent(parent_run_id, created_at)`。
+`idx_signals_run(run_id, name, status, created_at)`。
 
-表结构在打开时 `CREATE TABLE IF NOT EXISTS` 创建。**没有从 0.2/0.3 数据库迁移的路径**——旧 `runs.db`
-需换用新文件。`jobs` 存每个 Job 的摘要（JSON），`partial_state` 存失败/中断 Stage 的工作副本，
-供续跑跳过已成功 Job。0.5 的生命周期钩子是进程内回调，不落盘：快照与事件表结构不变。
+表结构在打开时 `CREATE TABLE IF NOT EXISTS` 创建，**没有从旧版本数据库迁移的路径**——0.7 移除了父子运行列与
+Stage 级尝试/重试列，旧 `runs.db` 需换用新文件重跑。`labels` / `waits` 以 JSON 文本存储；`jobs` 存每个
+Job 的摘要（JSON，含 Job 级 `retry_at`/`retry_attempt`），`partial_state` 存失败/中断/等待 Stage 的工作副本，
+供续跑跳过已成功 Job；`run_signals.payload` 以 codec（默认 JSON）序列化。生命周期钩子是进程内回调，不落盘；
+`wait`/`signal` 与 `labels`/`priority` 落盘持久化。
 
 ## 写入是增量的
 
 `save_snapshot` 不是整行覆盖：
 
-- `state` 序列化后与该行现有的 blob 比较，相同则不写该列（只更新 `status/version/updated_at/error`）；
+- `state` 序列化后与该行现有的 blob 比较，相同则不写该列（只更新 `status/version/updated_at/error` 等元数据）；
 - `run_stages` 只 upsert 与库中内容不同的行；
 - 因此一个只推进状态的 Stage 不会重写大 `state`，减少 WAL 增长。
 
@@ -122,7 +161,7 @@ from crawlflow import RunStatus
 
 snapshot = store.snapshot(run_id="r1")
 snapshot.status = RunStatus.PAUSED
-# state 未变化：SQLite 只更新 status/version/updated_at/error 列
+# state 未变化：SQLite 只更新 status/version/updated_at/error 等列
 version = store.save_snapshot(snapshot=snapshot, expected_version=snapshot.version)
 ```
 
@@ -142,6 +181,22 @@ while True:
 ```
 
 `SQLiteStateStore(max_events_per_run=N)` 只保留每 Run 最近 N 条事件（写入时删除更早的），适合事件量可控的场景；不设置则全量保留。
+
+## 指令、准入与信号
+
+- **指令**：`enqueue_command` 只对同 `(run_id, stage, kind)` 的 `pending` 指令去重；已 `claimed` 的指令不
+  阻止延迟重试再入队。`claim_command(now=...)` 只领取 `due_at <= now` 且所属 Run 为 `running` 的 `pending`
+  指令，按 `priority` 降序、`due_at`/`created_at`/`id` 升序；`queued` / `waiting` Run 的到期指令不会被领取。
+  `next_pending_due` / `has_open_command` 供 App 调度线程判断延迟与回收时机。
+- **准入**：`try_admit_run` 在存储锁（SQLite `BEGIN IMMEDIATE`）内统计 `running` 数量与各标签上限
+  （`label_limits` 以 `key:value` 规格解析），通过时原子把 `queued` 迁为 `running` 并递增版本；多进程共享
+  同一 SQLite 时仍成立。`runs(labels=)` 在 SQLite 中先查后按标签精确过滤再到 `limit` 截断。
+- **信号邮箱**：`add_signal` 校验 payload 可序列化且 Run 存在，写入 `run_signals`；`pending_signals` 按
+  `(created_at, id)` 返回待消费条目（可按 `name` 过滤）；`ack_signals` 仅把 `pending` 更新为 `acked` 并写
+  `acked_at`，未知或已确认 id 为空操作。等待记录 `RunSnapshot.waits` 随快照 CAS 更新；信号确认不回滚，
+  未确认信号可在后续执行中再次交付（至少一次）。
+- **快照字段**：`runs` 存 `labels`、`priority` 与 `waits`；Job 级非阻塞退避重试的 `retry_at`/`retry_attempt`
+  保存在 `JobSnapshot` 中，Stage 只以 `visits` 记录进入次数。
 
 ## 指令租约与跨进程
 
