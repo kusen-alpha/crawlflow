@@ -90,6 +90,34 @@ def upload(ctx: Context[TaskState]) -> None:
 - **分支**：Job 返回字符串视为“下一个 Stage”。一次 Stage 尝试最多返回一个名字；多个名字或未声明的名字抛
   `ContractError`。详见[环回（分支）](#环回分支)。
 
+```python
+def prepare(ctx: Context[TaskState]) -> None:
+    ctx.state["pages"] = [1, 2]
+
+
+def page_one(ctx: Context[TaskState]) -> None:
+    ctx.state["page_1"] = fetch(ctx.state["url"], page=1)
+
+
+def page_two(ctx: Context[TaskState]) -> None:
+    ctx.state["page_2"] = fetch(ctx.state["url"], page=2)
+
+
+def save(ctx: Context[TaskState]) -> None:
+    store_page(ctx.state["page_1"], ctx.state["page_2"])
+
+
+stage = Stage(
+    name="fetch",
+    jobs=(
+        prepare,                       # 第 1 步：串行
+        parallel(page_one, page_two),  # 第 2 步：组内并行
+        save,                          # 第 3 步：前两组都完成后执行
+    ),
+    concurrency=2,
+)
+```
+
 `StageSnapshot.jobs` 保存每个 Job 的状态、尝试次数与错误；`StageSnapshot.partial_state` 保存失败/中断时
 Stage 的工作副本（仅 `retry_unfinished=True`），供续跑。
 
@@ -125,12 +153,15 @@ class Fetch(Stage[TaskState]):
 - `@job` 放在最外层，可与 `@staticmethod` 组合（`staticmethod` 不绑定）；`classmethod` 明确拒绝并抛
   `FlowConfigError`。
 - 子类继承的类内 Job / 钩子同样绑定到子类实例。
-- 绑定发生在 `Stage` 实例化时。`Flow` 构建后 Stage 冻结：属性只读，`hooks` 不能再登记回调。
+- 绑定发生在 `Stage` 实例化时；每个实例获得类体 `Hooks` 与全部 `Job` 的独立副本（无 `self` 的静态/模块级
+  Job 也会复制为实例专属 `Job`）。`Flow` 构建后 Stage **属性**只读，但 `hooks` 不冻结，运行期仍可增删监听器。
 
 ## 生命周期钩子
 
-`Hooks` 为 Flow / Stage / Job 三层提供 `on_start` / `on_end` / `on_error`。每个钩子位只允许一个函数；
-可用注册装饰器或构造参数，重复登记抛 `FlowConfigError`。Flow 构建时校验签名并冻结。
+`Hooks` 为 Flow / Stage / Job 三层提供 `on_start` / `on_end` / `on_error`。每个钩子位支持多个监听器：
+叠加装饰器按注册顺序追加，构造参数可传单个可调用对象或序列；同一钩子位重复登记同一函数抛
+`FlowConfigError`。`remove(kind, fn)` 与 `clear(kind=None)` 可在运行期增删监听器（每次触发取监听器快照，
+修改只影响之后的触发）。Flow 构建时校验签名；每个 `Stage` 实例持有独立副本。
 
 ```python
 from crawlflow import Hooks, Job, Stage, job
@@ -152,22 +183,79 @@ flow = Flow(name="demo", entry=("fetch",), stages=[stage], hooks=Hooks(on_start=
 ```
 
 类体内也可以先声明 `hooks = Hooks()`，再用 `@hooks.on_start` 装饰带 `self` 的方法；绑定规则与类内 Job
-相同。`Hooks(strict=True)` 让该层钩子异常按正常失败/重试路径传播；默认隔离并记日志。
+相同，每个实例获得独立副本。
 
-| 层 | 入参 | 触发时点 | 次数 |
+多个监听器按注册顺序执行，也能在运行期增删；`on_start` / `on_end` 共享同一个 `Context`，写入随本次结果
+提交：
+
+```python
+hooks = Hooks()
+
+@hooks.on_start
+def first(ctx: Context[TaskState]) -> None:
+    ctx.state.setdefault("trace", []).append("start:1")
+
+@hooks.on_start
+def second(ctx: Context[TaskState]) -> None:
+    ctx.state["trace"].append("start:2")   # 能看到 first 的写入
+
+hooks.remove("start", second)              # 之后的触发只调用 first
+# hooks.clear("end")                       # 也可清空单个槽位；clear() 清空全部
+```
+
+`on_error` 只在最终失败/中断时触发一次；Flow 钩子拿到 `RunSnapshot`，失败错误参数为字符串：
+
+```python
+from crawlflow import Hooks, RunSnapshot
+
+flow_hooks = Hooks()
+
+@flow_hooks.on_start
+def prepare(snapshot: RunSnapshot) -> None:
+    snapshot.state["started"] = True       # 随首次运行提交
+
+@flow_hooks.on_error
+def report(snapshot: RunSnapshot, error: str) -> None:
+    log.error("run %s failed: %s", snapshot.run_id, error)
+
+flow = Flow(name="demo", entry=("fetch",), stages=[stage], hooks=flow_hooks)
+```
+
+`async def` 钩子同样受支持，复用引擎的异步执行通道：
+
+```python
+job_hooks = Hooks()
+
+@job_hooks.on_end
+async def flush(ctx: Context[TaskState]) -> None:
+    await flush_metrics(ctx.run_id, ctx.job, ctx.job_attempt)
+```
+
+钩子的异常**始终严格**：任一监听器抛错即停止该槽位剩余监听器，并按该层既有失败/重试路径传播；
+不再有 `strict` 开关。`on_start` / `on_end` 是执行环节，`on_error` 只做失败收尾（详见下表）。
+
+| 层 | 入参 | `on_start` / `on_end` | `on_error` |
 | --- | --- | --- | --- |
-| Job | `Context`（`ctx.job` / `ctx.job_attempt` 已填） | 每次调用前 / 成功后 / 失败后 | 每次调用（含重试） |
-| Stage | `Context`（`ctx.job=None`、`ctx.job_attempt=0`） | 每次尝试开始 / 成功 / 失败 | 每次 Stage 尝试 |
-| Flow | `RunSnapshot` | 每次 `run` / `resume` 驱动会话开始 / 终态 | 每次驱动会话 |
+| Job | `Context`（`ctx.job` / `ctx.job_attempt` 已填） | 每次调用前 / 业务成功后 | 仅最终失败/中断一次 |
+| Stage | `Context`（`ctx.job=None`、`ctx.job_attempt=0`） | 每次尝试前 / 成功后 | 仅最终失败/中断一次 |
+| Flow | `RunSnapshot` | 首次运行开始前 / 仅成功提交前 | 仅失败终态提交前 |
 
-- **对称**：每次 `on_start` 有且仅有一个对应的 `on_end` 或 `on_error`。暂停不结束 Flow 会话，
-  `resume` 会重新触发 `on_start`。
-- **特殊终态**：`RunInterrupted` 走 `on_error`；`on_error="skip"` 时原始失败走 `on_error`；
-  Flow 取消走 `on_end`（用 `snapshot.status` 区分）；Flow 失败时错误参数是 `snapshot.error` 字符串。
-- **顺序**：先落盘、再发事件、最后调用钩子；`on_start` 在对应 `*_started` 事件之后、真正执行之前。
-- **活对象**：钩子拿到同一个活 `Context`（`state` / `runtime` / `services` 不拷贝）。引擎**不会**把钩子对
-  `state` 的修改并入提交，钩子应按只读观察者使用；需要写状态请在 Job 内完成。
-- **异常**：默认隔离并记日志；`strict=True` 时按该层既有失败/重试路径处理；钩子异常不会再次触发钩子。
+- **统一执行链**：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件。`on_start` / `on_end` 是执行环节：
+  监听器共享同一个活 `Context`（前一个监听器的写入对后一个可见）；全部通过后，钩子写入随本次结果一起提交
+  （Stage `on_start`/`on_end` 写入合并进工作副本；Job 钩子写入随 Job 结果合并）。任一监听器抛错则按该层
+  既有失败/重试路径处理，不提交成功结果。
+- **事件顺序**：`*_started` 在 `on_start` 全部通过后、业务执行前发出；终态事件在 `on_end` 通过并提交后发出；
+  `on_start` 失败时不发 `*_started`。
+- **`on_error`**：只在最终失败/中断时触发一次（中间失败重试不触发）；在失败快照提交与失败事件之前执行，
+  其写入随失败快照提交；自身异常只记日志，不覆盖原始错误，不重试也不再触发钩子；同一槽位部分监听器失败时，
+  该槽位的写入整体回滚。
+- **Flow 语义**：`on_start` 只在 Run 首次运行触发（`resume` 不重触发）；其失败使 Run 以钩子错误落盘为
+  `failed` 且不执行任何 Stage。`on_end` 仅 `succeeded` 提交前触发，失败会把 Run 改为 `failed`（错误为钩子
+  错误）并走 Flow `on_error`，钩子写入不泄漏。`on_error` 仅 `failed` 终态前触发，错误参数是
+  `snapshot.error` 字符串（`snapshot.status == "failed"`）。`paused` / `cancelled` 不触发 Flow 任何钩子
+  （取消不触发 `on_end`）。
+- **特殊失败**：Job/Stage 的 `RunInterrupted` 最终中断触发各自 `on_error` 一次；`on_error="skip"` 的原始失败
+  仍触发 Stage `on_error`。
 - **sync/async**：同步函数直接调用；`async def` 复用引擎的异步通道执行，不单独设超时。
 - **线程**：Flow 钩子在驱动线程（`run` / `resume` 调用方）执行；Stage / Job 钩子在该 Stage 任务线程执行。
 
@@ -222,7 +310,7 @@ flow = Flow(
 5. Job 计划非法：空计划、空的 `parallel` 组、非 `Job` 条目、重名或无名的 Job、非正超时、非法重试/`required`、
    `concurrency` 非正整数、`retry_unfinished` 非布尔；
 6. 钩子非法：`hooks` 不是 `Hooks` 实例、签名无法接受对应入参（`on_error` 还需接受 `error`）、
-   `classmethod` Job。
+   同一钩子位重复登记同一监听器、非可调用监听器、`classmethod` Job。
 
 运行期还有一条：Job 环回返回的目标如果属于 `unused`，抛 `ContractError`（它不在本次运行的调度范围内）。
 控制面 `retry` 一个 `unused` Stage 仍是有效的“激活”手段——重置后它会重新参与调度。
@@ -270,6 +358,26 @@ def paginate(ctx):
 - 失败 Stage 的工作副本存进 `partial_state`（`retry_unfinished=True` 时），供后续续跑；
 - 并行分支各自在独立工作副本上提交，最终按成功顺序合并（快照写入用运行级锁串行化）。
 
+```python
+@job(name="cleanup")
+def cleanup(ctx: Context[TaskState]) -> None:
+    rows = ctx.require_state(key="rows")   # 缺键时抛带 Stage 名的 KeyError
+    ctx.state["rows"] = rows[:10]
+    ctx.state.pop("scratch", None)         # 删除的键也会随提交合并
+
+
+stage = Stage(name="cleanup", jobs=(cleanup,))
+```
+
+失败后可通过快照查看保留的工作副本：
+
+```python
+snapshot = engine.run(run_id="r1", initial_state={"url": "https://example.com"})
+if snapshot.status.value == "failed":
+    print(snapshot.state)                          # 只含已成功 Stage 的产物
+    print(snapshot.stages["fetch"].partial_state)  # 失败 Stage 的工作副本
+```
+
 通过 `ctx.require_state(key=...)` / `ctx.require_runtime(key=...)` 读取必需键，缺失时抛带 Stage 名的 `KeyError`。
 
 ## 两层重试
@@ -298,6 +406,20 @@ retry = RetryPolicy(max_attempts=3, backoff=5.0)
 - **Stage 截止时间**：`Stage(timeout=...)` 是整次尝试的总预算。引擎为每个 Job 计算剩余时间，
   实际超时 = `min(job.timeout, 剩余)`；预算耗尽后下一个 Job 直接以 `StageTimeoutError` 失败。
 
+```python
+@job(name="fetch", timeout=5, retry=RetryPolicy(max_attempts=2, backoff=1.0))
+def fetch_job(ctx: Context[TaskState]) -> None:
+    ctx.state["page"] = fetch(ctx.state["url"])
+
+
+stage = Stage(
+    name="fetch",
+    timeout=15,                            # 本次尝试的总预算，所有 Job 共享
+    retry=RetryPolicy(max_attempts=2),
+    jobs=(fetch_job,),
+)
+```
+
 同步函数本身无法被强制终止，超时后可能仍在后台线程跑完；有严格超时要求时优先用 `async def`。
 超时与重试组合生效（Job 超时先触发，预算耗尽后整段进入 Stage 重试）。
 
@@ -308,6 +430,24 @@ retry = RetryPolicy(max_attempts=3, backoff=5.0)
 - Stage 级 `on_error="abort"`（默认）：Stage 记 `failed`，其下游保持 `pending`（不会被调度），
   其余并行分支照常跑完，运行最终记 `failed`，`error` 取自首个失败 Stage。
 - Stage 级 `on_error="skip"`：Stage 记 `skipped`，下游视其依赖已满足可继续；适合通知、收尾等非关键步骤。
+
+```python
+@job(name="main")
+def upload_main(ctx: Context[TaskState]) -> None:
+    upload(ctx.state["rows"], bucket="main")
+
+
+@job(name="backup", required=False)
+def upload_backup(ctx: Context[TaskState]) -> None:
+    upload(ctx.state["rows"], bucket="backup")
+
+
+stage = Stage(
+    name="upload",
+    on_error="skip",                       # 最终失败时记为 skipped，下游继续
+    jobs=(upload_main, upload_backup),     # backup 失败只写 Job 摘要
+)
+```
 
 失败分支的重新执行由控制面 `retry` 驱动：它把失败/跳过 Stage 及其下游重置为 `pending`、把运行置回
 `running`，并重新入队执行。详见[控制面与重试](control-plane.md#重试规则)。
@@ -320,6 +460,24 @@ retry = RetryPolicy(max_attempts=3, backoff=5.0)
 - 并行的 Job 或 Stage 写同一个键时，按提交顺序合并，**last-writer-wins**，不报错；
 - 缺键在 Job 内表现为普通 `KeyError`，按该 Job 的 `retry` / `required` 与 Stage 的 `on_error` 语义处理；
 - 形状与键名建议用 `TypedDict` 表达（`Stage[TaskState]`），并在测试中覆盖关键字段。
+
+```python
+from typing import TypedDict
+
+
+class TaskState(TypedDict, total=False):
+    cookies: dict[str, str]
+    rows: list[dict]
+
+
+@job(name="parse")
+def parse_rows(ctx: Context[TaskState]) -> None:
+    cookies = ctx.require_state(key="cookies")
+    ctx.state["rows"] = parse(cookies)
+
+
+stage = Stage(name="parse", jobs=(parse_rows,))
+```
 
 需要先后保证时用 `next_stages` 串起边：执行顺序是唯一的数据可见性保证。
 

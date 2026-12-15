@@ -33,23 +33,31 @@
   `FlowConfigError`。
 - **Job 计划简写**：`jobs` 可直接接受 `parallel(...)` 作为整段并行计划；多步骤仍用元组，实例化后统一归一化为元组（单个 `Job` 直接传入同样支持）。
 - **`Hooks`**：每层一个钩子组，`on_start(payload)` / `on_end(payload)` / `on_error(payload, error)`；
-  注册装饰器或构造参数；每个钩子位只允许一个函数，重复登记抛 `FlowConfigError`；`strict=True` 让该层
-  钩子异常按正常失败/重试路径传播；`copy()` 供实例绑定，`freeze()` 后不可再登记。
+  每个钩子位支持多个监听器（叠加装饰器按注册顺序追加，构造参数可传单个可调用对象或序列）；同一槽位重复
+  登记同一函数、非可调用、未知 kind 抛 `FlowConfigError`；提供 `remove(kind, fn)` / `clear(kind=None)`；
+  不冻结，运行期可增删监听器（每次触发对监听器元组取快照）。
 - **三层接入**：`Flow(hooks=)`、`Stage(hooks=)` / 类属性 `hooks`、`Job(hooks=)`，以及
   `@stage(hooks=)` / `@job(hooks=)`。
-- **调用语义**：Job 钩子每次调用（含重试）触发，入参 `Context` 带 `job` / `job_attempt`；Stage 钩子每次
-  尝试触发，入参 `Context` 的 `job=None`、`job_attempt=0`；Flow 钩子每次 `run` / `resume` 驱动会话触发，
-  入参 `RunSnapshot`。
-- **顺序与映射**：落盘 → 事件 → 钩子；`on_start` 在对应 `*_started` 事件之后。`RunInterrupted` 与
-  `on_error="skip"` 的原始失败走 `on_error`；Flow 取消走 `on_end`；Flow 失败的错误参数为
-  `snapshot.error` 字符串；暂停不触发 Flow 终态钩子，恢复时重新 `on_start`。
-- **活对象与隔离**：钩子拿到同一个活 `Context`（`state` / `runtime` / `services` 不拷贝），引擎不合并
-  钩子的写入；钩子异常默认隔离并记日志，且不会递归触发钩子；同步与 `async def` 钩子均支持。
+- **实例隔离**：每个 Stage 实例获得类体 `Hooks` 与全部 Job 的独立副本（含静态/模块级 Job）。
+- **统一执行链**：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件。`on_start` / `on_end` 监听器共享
+  同一活 `Context`（写入对后续监听器可见），写入随结果提交；任一监听器抛错即停止该槽位并按该层失败/重试
+  路径传播，不提交成功结果。`*_started` 在 `on_start` 通过后、业务前发出；终态事件在 `on_end` 通过并提交
+  后发出；`on_start` 失败时不发 `*_started`。
+- **`on_error`**：只在最终失败/中断时触发一次（中间重试不触发），在失败快照提交前执行，写入随失败快照
+  提交；自身异常只记日志，不覆盖原始错误，不重试也不再触发钩子；同一槽位失败时写入回滚。
+- **Flow 也是执行环节**：`on_start` 仅首次运行触发（`resume` 不重触发），失败则 Run 不执行任何 Stage、
+  以钩子错误落盘 `failed`；`on_end` 仅 `succeeded` 提交前触发，失败则 Run 改为 `failed`（错误为钩子异常）
+  并走 Flow `on_error`，不泄漏写入；`on_error` 仅 `failed` 终态前触发，错误参数为 `snapshot.error` 字符串。
+  `paused` / `cancelled` 不触发 Flow 任何钩子（取消不触发 `on_end`）。
+- **兼容说明**：`RunInterrupted` 最终中断与 `on_error="skip"` 的原始失败会触发 Job/Stage `on_error` 一次；
+  `ContractError` 仍不重试、不跳过，但 Stage `on_error` 会作为失败收尾触发一次。
 - **新导出**：`Hooks`。
 
 ### 行为注意
 
-- `Flow` 构建后冻结所有 Stage、Job 钩子与 Flow 钩子；之后再改 Stage 属性或登记钩子抛 `FlowConfigError`。
+- `Flow` 构建后只冻结 Stage 属性；之后再改 Stage 属性抛 `FlowConfigError`。`Hooks` 不冻结。
+- 钩子异常始终严格（删除 `strict` 开关）；`on_error` 自身异常被隔离。
+- Flow 钩子不再在每次 `resume` 会话重新 `on_start`，且取消不触发 `on_end`。
 - 0.5 含破坏性 API 变更（移除 `requires` / `provides`）；“构建后修改 Stage”的旧用法也会开始报错。
 
 ## 0.4.0

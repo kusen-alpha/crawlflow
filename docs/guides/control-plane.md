@@ -31,6 +31,25 @@
 
 异常类型与触发条件见[错误处理](../reference/errors.md)。
 
+完整调用示例（假设 `App.router(prefix="/runs")` 已挂载在 `127.0.0.1:8000`）：
+
+```bash
+BASE=http://127.0.0.1:8000/runs
+
+# 提交运行（App.router 额外提供 POST /runs 与 GET /flows）
+curl -sS -X POST "$BASE" -H 'content-type: application/json' -d '{"flow": "demo", "run_id": "task-1", "state": {"url": "https://example.com"}}'
+
+# 查询快照与增量拉取事件
+curl -sS "$BASE/task-1"
+curl -sS "$BASE/task-1/events?after_seq=0&limit=100"
+
+# 暂停 -> 注入 -> 恢复 -> 重试失败 Stage
+curl -sS -X POST "$BASE/task-1/pause"
+curl -sS -X PATCH "$BASE/task-1/state" -H 'content-type: application/json' -d '{"state": {"cookies": {"sid": "abc"}}, "expected_version": 3}'
+curl -sS -X POST "$BASE/task-1/resume"
+curl -sS -X POST "$BASE/task-1/stages/collect/retry?mode=unfinished"
+```
+
 ## 状态转移一览
 
 | 操作 | 允许的当前状态 | 结果 |
@@ -60,6 +79,14 @@ control.resume(run_id="r1")    # paused -> running，入队一条 START
 - `pause` / `resume` / `cancel` 会级联到直属子 Run（递归），只作用于状态相同的子 Run。
 
 ## 取消
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/runs/task-1/cancel
+```
+
+```python
+control.cancel(run_id="task-1")   # -> cancelled，追加 run_cancelled
+```
 
 - `cancel` 把运行 CAS 写为 `cancelled` 并追加 `run_cancelled`；这是终态，但可经 `resume` 重新启动。
 - 在途 Stage 的半成品被丢弃，`resume` 时该 Stage 重新执行。
@@ -164,3 +191,18 @@ app.include_router(
 
 控制面**不带鉴权**，且 `PATCH /state`、`pause`、`cancel`、`retry` 都能改写运行状态。部署时必须
 置于网关/内网鉴权之后、只绑定回环地址，并用 `visible_stages` 关闭不需要暴露的 Stage。详见[部署与安全](deployment.md)。
+
+```python
+import os
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+
+
+def require_admin(token: str = Header(default="")) -> None:
+    if token != os.environ["CRAWLFLOW_ADMIN_TOKEN"]:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+api = FastAPI(dependencies=[Depends(require_admin)])
+api.include_router(service.router(prefix="/runs"))   # 所有 /runs 路由都先鉴权
+```

@@ -29,20 +29,23 @@
 | 类内 Job | 在 `Stage` 子类体内用 `@job` 定义第一个参数为 `self` 的方法，实例化时绑定 |
 | Job 计划简写 | 序列步骤用元组；整段并行组可直接写 `parallel(...)` |
 | 生命周期钩子 | `Flow(hooks=)`、`Stage(hooks=)` / 类属性、`Job(hooks=)` / `@job(hooks=)` / `@stage(hooks=)` |
-| `Hooks` API | `on_start` / `on_end` / `on_error` 注册装饰器，或构造参数；每层每类钩子只允许一个 |
+| `Hooks` API | `on_start` / `on_end` / `on_error` 支持多监听器（装饰器叠加或构造传序列）；`remove(kind, fn)` / `clear(kind=None)`；运行期可增删，不冻结 |
 | `Context` 字段 | 新增 `ctx.job`（Stage 级钩子为 `None`）与 `ctx.job_attempt`（Stage 级为 `0`） |
 | 新导出 | `Hooks` |
 
 ### 行为注意
 
-- **构建后冻结**：`Flow(...)` 构建时冻结所有 Stage、Job 钩子与 Flow 钩子；之后再改 Stage 属性或登记钩子
-  抛 `FlowConfigError`。若此前有“构建后再改 Stage 配置”的代码，需要在构造 Flow 前完成配置。
-- **钩子是观察者**：钩子拿到活 `Context`，但引擎不合并钩子对 `state` 的修改；写状态请在 Job 内完成。
-- **异常默认隔离**：钩子抛错只记日志；需要传播时用 `Hooks(strict=True)`，它会按该层正常失败/重试路径处理，
-  且不会递归触发钩子。
-- **顺序**：落盘 → 事件 → 钩子；Flow 的 `on_start` 每次 `run` / `resume` 会话都会触发。
-- **特殊终态**：`RunInterrupted` 与 `on_error="skip"` 的原始失败走 `on_error`；Flow 取消走 `on_end`；
-  Flow 失败的错误参数是 `snapshot.error` 字符串。
+- **构建后冻结范围**：`Flow(...)` 构建时只冻结 Stage 属性；再改 Stage 属性抛 `FlowConfigError`。
+  `Hooks` 不冻结，运行期可增删监听器。
+- **实例隔离**：每个 Stage 实例获得类体 `Hooks` 与全部 `Job` 的独立副本（含静态/模块级 Job）。
+- **统一执行链**：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件；钩子对 `state` 的写入随结果提交；
+  钩子失败按该层失败/重试路径处理，不提交成功结果，`on_start` 失败时不发 `*_started`。
+- **异常始终严格**：删除 `Hooks(strict=...)`；任一监听器抛错即停止该槽位并传播。`on_error` 自身异常只记
+  日志、不覆盖原始错误。
+- **`on_error` 终态一次**：只在最终失败/中断时触发，不在中间重试时触发；写入随失败快照提交。
+- **Flow 钩子**：`on_start` 只在首次运行触发（`resume` 不重触发）；`on_end` 仅 `succeeded` 提交前触发；
+  `on_error` 仅 `failed` 终态前触发，错误参数是 `snapshot.error` 字符串；`paused` / `cancelled` 不触发
+  Flow 任何钩子（取消不触发 `on_end`）。
 - **绑定范围**：只绑定类体内第一个参数为 `self` 的方法；模块级函数与 `staticmethod` 不绑定，
   `classmethod` 明确拒绝。
 

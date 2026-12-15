@@ -141,16 +141,21 @@ Stage attempt 与 Job invocation 是执行实例，只存在于快照（`StageSn
 
 ## 生命周期钩子
 
-- **三层回调**：Flow / Stage / Job 各有 `on_start` / `on_end` / `on_error`，由 `Hooks` 持有，每个钩子位
-  只允许一个函数。Flow 构建时校验签名并冻结全部可达的 `Hooks`。
-- **分发**：引擎在落盘与事件之后同步调用钩子；Flow 钩子在驱动线程（`run` / `resume` 调用方），Stage / Job
-  钩子在该 Stage 任务线程。钩子共用引擎的异步通道，`async def` 钩子无需单独配置。
-- **隔离**：钩子异常默认只记日志；`Hooks(strict=True)` 重抛，使其按该层正常失败/重试路径处理。钩子异常
-  不会再次触发钩子，避免递归。
-- **活对象**：钩子拿到引擎当前的活 `Context`，不拷贝 `state` / `runtime` / `services`；引擎也不合并钩子的
-  写入。钩子是观察通道，不是状态提交通道。
-- **类内绑定**：`Stage` 实例化时把类体内第一个参数为 `self` 的 `@job` 方法与钩子方法绑定到实例；模块级
-  函数与 `staticmethod` 不绑定，`classmethod` 拒绝。绑定后用 `freeze()` 关闭配置修改。
+- **三层回调**：Flow / Stage / Job 各有 `on_start` / `on_end` / `on_error`，由 `Hooks` 持有；每个钩子位
+  支持多个监听器（注册顺序执行，重复登记同一函数抛错）。`Hooks` 不冻结，运行期可增删监听器；Flow 构建时
+  校验签名并只冻结 Stage 属性。
+- **统一执行链**：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件。`*_started` 在 `on_start` 全部
+  通过后发出；终态事件在 `on_end` 通过并提交后发出。`on_start` / `on_end` 的监听器共享同一活 `Context`，
+  写入随结果一起提交；任一监听器抛错即中断该槽位并进入该层失败/重试路径。
+- **失败收尾**：`on_error` 只在最终失败/中断时触发一次（中间重试不触发），在失败快照提交前执行，写入随
+  失败快照提交；自身异常只记日志，不覆盖原始错误，也不再递归触发钩子。
+- **Flow 钩子**：`on_start` 仅首次运行触发（`resume` 不重触发），失败则 Run 不执行任何 Stage 并以钩子错误
+  落盘 `failed`；`on_end` 仅 `succeeded` 提交前触发，失败则 Run 变为 `failed`；`on_error` 仅 `failed`
+  终态前触发，错误参数是 `snapshot.error` 字符串。`paused` / `cancelled` 不触发 Flow 钩子。
+- **分发与异步**：Flow 钩子在驱动线程（`run` / `resume` 调用方），Stage / Job 钩子在该 Stage 任务线程；
+  `async def` 钩子复用引擎异步通道，无独立超时。
+- **类内绑定**：`Stage` 实例化时把类体内第一个参数为 `self` 的 `@job` 方法与钩子方法绑定到实例，并为每个
+  实例复制独立的 `Hooks` 与全部 `Job`；模块级函数与 `staticmethod` 不绑定，`classmethod` 拒绝。
 
 ## 暂停、取消与注入
 

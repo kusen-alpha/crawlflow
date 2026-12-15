@@ -10,7 +10,7 @@
 - **Stage = Job 计划**：序列步骤用元组 `jobs=(...)`；整段只有一个并行组时直接 `jobs=parallel(...)`。按声明顺序串行，`parallel(job_a, job_b)` 分组并发，组内线程数受 `Stage.concurrency` 约束（默认 1，即默认串行）。`@stage` 等价于单 Job 的 Stage，0.3 的简单写法不变。
 - **Job 级失败语义**：`required=False` 的 Job 失败只记录、Stage 继续；必需 Job 失败时**当前组跑完**、后续组不再启动、Stage 记为失败。Job 可各自设置 `retry` 与 `timeout`，Stage 另有整体重试与共享截止时间。
 - **Job 级续跑**：Stage 的工作副本与每个 Job 的摘要随快照落盘。重试/恢复时跳过已成功 Job（`retry_unfinished=True`，默认）；`retry_unfinished=False` 或控制面 `retry?mode=all` 强制整段重跑。
-- **类内 Job 与生命周期钩子**：`@job` 可直接写在 `Stage` 子类体内，第一个参数为 `self` 的方法在实例化时绑定到实例。Flow / Stage / Job 各有 `Hooks`（`on_start` / `on_end` / `on_error`），在落盘与事件之后分派；钩子异常默认隔离，`Hooks(strict=True)` 按该层失败/重试路径传播。`Flow` 构建后 Stage 与钩子冻结为只读。
+- **类内 Job 与生命周期钩子**：`@job` 可直接写在 `Stage` 子类体内，第一个参数为 `self` 的方法在实例化时绑定到实例，每个 Stage 实例持有独立副本。Flow / Stage / Job 各有 `Hooks`（`on_start` / `on_end` / `on_error`），每槽支持多监听器与运行期增删；`on_start` / `on_end` 属于执行链，钩子写入随结果提交，异常严格按该层失败/重试传播，`on_error` 仅在最终失败/中断时触发一次。`Flow` 构建后仅冻结 Stage 属性。
 - **并行与协作**：无依赖的 Stage 并发执行；一个线程池承载所有 Stage 与子 Run；`parallel` 组使用 Stage 私有线程。
 - **环回（分支）**：一个 Job 返回已声明的 Stage 名即“回到该 Stage”：把目标及其传递下游重置为 `pending` 后重跑；一次尝试内返回多个名字或未知名字抛 `ContractError`。这是显式环回，不做“跳过后中间节点”。
 - **失败语义**：失败 Stage 不再重排，其下游保持 `pending`，其余并行分支照常跑完；运行最终判 `failed`，已完成分支的 `state` 保留。`on_error="skip"` 让失败 Stage 记为 `skipped` 且下游继续。

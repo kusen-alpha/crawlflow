@@ -133,26 +133,27 @@ stateDiagram-v2
 
 ## 生命周期钩子时点
 
-0.5 的生命周期钩子**不新增事件**，状态图与事件目录不变。钩子在同一线程内同步调用，顺序固定为
-**落盘 → 事件 → 钩子**：
+0.5 的生命周期钩子**不新增事件**，状态图与事件目录不变。`on_start` / `on_end` 是执行环节，
+`on_error` 只在最终失败/中断时触发一次：
 
-| 层 | 钩子 | 相对事件 |
+| 层 | 钩子 | 相对事件与提交 |
 | --- | --- | --- |
-| Job | `on_start` | `job_started` 之后、调用 Job 之前 |
-| Job | `on_end` | 合并工作副本并提交 `job_finished` 之后 |
-| Job | `on_error` | `job_retry_scheduled` / `job_failed` 之后（含 `interrupted` 与契约冲突） |
-| Stage | `on_start` | `stage_started` 之后、Job 计划开始之前 |
-| Stage | `on_end` | `stage_succeeded` 之后 |
-| Stage | `on_error` | `stage_failed` / `stage_skipped` 之后；中断时在 Stage 重置为 `pending` 之后 |
-| Flow | `on_start` | 取得运行租约、开始驱动会话之后 |
-| Flow | `on_end` | `run_succeeded` / `run_cancelled` 落盘与事件之后 |
-| Flow | `on_error` | `run_failed` 落盘与事件之后，错误参数为 `snapshot.error` 字符串 |
+| Job | `on_start` | 调用 Job 前；全部通过后发 `job_started`。失败则本次失败（走重试/失败路径），不发 `job_started` |
+| Job | `on_end` | 业务成功后、合并/落盘与 `job_finished` 前；失败则本次失败（走重试/失败路径） |
+| Job | `on_error` | 最终失败/中断时、失败快照落盘与 `job_failed` 前（重试不触发） |
+| Stage | `on_start` | Job 计划开始前；全部通过后发 `stage_started`。失败则本次尝试失败（走重试/失败路径），不发 `stage_started` |
+| Stage | `on_end` | 成功后、`stage_succeeded` 落盘与事件前；失败则本次尝试失败（走重试/失败路径） |
+| Stage | `on_error` | 最终失败/中断时、失败快照落盘与 `stage_failed` / `stage_skipped` 前；中断时在 Stage 重置为 `pending` 前 |
+| Flow | `on_start` | 首次运行开始前（`resume` 不重触发）；失败则 Run 不执行任何 Stage，以钩子错误落盘 `failed` |
+| Flow | `on_end` | 仅 `succeeded` 提交与 `run_succeeded` 事件前；失败则改为 `failed` 并走 Flow `on_error` |
+| Flow | `on_error` | 仅 `failed` 终态提交与 `run_failed` 事件前，错误参数为 `snapshot.error` 字符串 |
 
-- 每次 `on_start` 恰好对应一个 `on_end` 或 `on_error`；暂停不触发 Flow 终态钩子，`resume` 作为新驱动会话
-  重新触发 Flow `on_start`。
-- 钩子异常默认隔离并记日志；`Hooks(strict=True)` 按该层既有失败/重试路径传播；Flow 级 strict 异常在落盘与
-  事件之后抛给驱动方。
-- 钩子拿到活 `Context`，引擎不合并钩子对 `state` 的修改。
+- 统一执行链：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件；`on_start` / `on_end` 监听器共享同一活
+  `Context`，写入随成功结果提交；任一监听器抛错即停止该槽位并按该层既有失败/重试路径传播。
+- `on_error` 的写入随失败快照提交；自身异常只记日志、不覆盖原始错误、不重试。同一槽位部分监听器失败时，
+  该槽位写入整体回滚。
+- `paused` / `cancelled` 不触发 Flow 任何钩子（取消不触发 `on_end`），`resume` 不重新触发 Flow `on_start`。
+- `RunInterrupted` 最终中断会触发 Job 与 Stage 的 `on_error` 各一次。
 
 ## 快照字段
 

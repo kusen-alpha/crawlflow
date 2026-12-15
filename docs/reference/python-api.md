@@ -53,32 +53,41 @@ Job 返回一个已声明的 Stage 名表示**环回**（重置目标及传递�
 ```python
 class Hooks(Generic[P]):
     def __init__(self, *, on_start=None, on_end=None,
-                 on_error=None, strict: bool = False) -> None
+                 on_error=None) -> None
 
     def on_start(self, fn: Callable[[P], Any]) -> Callable[[P], Any]
     def on_end(self, fn: Callable[[P], Any]) -> Callable[[P], Any]
     def on_error(self, fn: Callable[[P, BaseException], Any]) -> Callable[[P, BaseException], Any]
+    def remove(self, kind: str, fn: Callable[..., Any]) -> None
+    def clear(self, kind: str | None = None) -> None
     def copy(self) -> Hooks[P]
-    def freeze(self) -> None
-
-    strict: bool                    # 冻结后不可修改
 ```
 
-每个钩子位只允许一个函数；重复登记、冻结后登记、非可调用值均抛 `FlowConfigError`。注册装饰器返回原函数。
-`Flow` 构建时冻结所有可达的 `Hooks`。
+每个钩子位支持**多个监听器**：叠加装饰器按注册顺序追加；构造参数可传单个可调用对象或其序列。
+同一钩子位重复登记同一个可调用对象抛 `FlowConfigError`；非可调用、未知 `kind` 同样抛 `FlowConfigError`。
+`remove(kind, fn)` 移除单个监听器（不存在时为空操作），`clear(kind=None)` 清空指定或全部钩子位。
+`Hooks` **不冻结**：运行期可随时增删监听器，每次触发对当前监听器元组取快照，修改只影响之后的触发。
+每个 `Stage` 实例获得类体 `Hooks` 与全部 `Job` 的独立副本。
 
 | 层 | 入参 `P` | 触发时点 | 次数 |
 | --- | --- | --- | --- |
-| Job | `Context` | 每次调用前 / 成功后 / 失败后 | 每次调用（含重试） |
-| Stage | `Context`（`job=None`、`job_attempt=0`） | 每次尝试开始 / 成功 / 失败 | 每次 Stage 尝试 |
-| Flow | `RunSnapshot` | `run` / `resume` 驱动会话开始 / 终态 | 每次驱动会话 |
+| Job | `Context` | `on_start` 每次调用前；`on_end` 业务成功后；`on_error` 最终失败/中断时 | `on_start`/`on_end` 每次调用（含重试）；`on_error` 仅最终一次 |
+| Stage | `Context`（`job=None`、`job_attempt=0`） | `on_start` 每次尝试前；`on_end` 成功后；`on_error` 最终失败/中断时 | `on_start`/`on_end` 每次尝试；`on_error` 仅最终一次 |
+| Flow | `RunSnapshot` | `on_start` 首次运行开始时；`on_end` 仅成功前；`on_error` 仅失败终态前 | 每个 Run 最多一次 |
 
-- 钩子拿到活对象，引擎不拷贝 `state` / `runtime` / `services`，也不合并钩子的写入（按只读观察者使用）。
-- 先落盘、再事件、最后钩子；`on_start` 在对应 `*_started` 事件之后。
-- 每次 `on_start` 恰好对应一个 `on_end` 或 `on_error`；暂停不触发 Flow 终态钩子，`resume` 重新触发 `on_start`。
-- `RunInterrupted`、`on_error="skip"` 的原始失败走 `on_error`；Flow 取消走 `on_end`，Flow 失败的错误参数是
-  `snapshot.error` 字符串。
-- 异常默认隔离并记日志；`Hooks(strict=True)` 时按该层既有失败/重试路径传播；钩子异常不再触发钩子。
+- **统一执行链**：`on_start` → 业务 → `on_end` → 合并/落盘 → 终态事件。`on_start` 与 `on_end` 都是执行
+  环节：监听器共享同一 `Context`（前一个监听器的写入对后一个可见），全部通过后写入随结果一起提交；
+  任一监听器抛错即中断后续监听器，按该层既有失败/重试路径处理，不提交成功结果。
+- **事件顺序**：`*_started` 在 `on_start` 全部通过后、业务执行前发出；终态事件在 `on_end` 通过并提交后发出。
+  `on_start` 失败时不发 `*_started`。
+- **`on_error`**：只在最终失败/中断时触发一次，不在中间重试时触发；在失败快照提交与失败事件前执行；
+  其状态写入随失败快照提交。`on_error` 自身异常只记日志，不覆盖原始错误，不重试，也不再递归触发钩子；
+  同一槽位已有监听器的写入在该槽位失败时回滚。
+- **Flow 也是执行环节**：`on_start` 只在首次运行触发（`resume` 不重触发）；其失败使 Run 不执行任何 Stage、
+  以钩子错误落盘为 `failed`（并走 Flow `on_error`）。`on_end` 只在 `succeeded` 提交前触发；其失败把 Run
+  改为 `failed`（错误为钩子异常）并走 Flow `on_error`，且不泄漏该钩子写入。`on_error` 只在 `failed`
+  终态提交前触发，错误参数是 `snapshot.error` 字符串。`paused` / `cancelled` 是中间/非成功状态，不触发
+  Flow 任何钩子（取消不触发 `on_end`）。
 - 同步钩子直接调用；`async def` 钩子走引擎异步通道，无独立超时。
 
 ## Stage
@@ -106,7 +115,7 @@ class Stage(Generic[S]):
                  retry_unfinished=None, hooks=None) -> None
 
     def iter_jobs(self) -> tuple[Job[Any], ...]    # 按声明顺序展开全部 Job
-    def freeze(self) -> None                       # 冻结属性与钩子；Flow 构建后自动调用
+    def freeze(self) -> None                       # 冻结 Stage 属性；Flow 构建后自动调用
 ```
 
 | 属性 | 含义 |
@@ -198,7 +207,7 @@ class Flow(Generic[S]):
     ) -> Engine[Any]
 ```
 
-构造期静态校验：名称非空；至少一个 Stage；Stage 名唯一；`next_stages` 目标存在、不自指、不重复；无环（Kahn）；`entry` 非空、存在、无上游、无重复；`next_limit` 为正整数且配合 `next_stages`。`hooks` 必须是 `Hooks`，每个 Job / 钩子可调用对象的签名必须能接受 `Context`（`on_error` 还要能接受 `error`）。校验通过后冻结 Flow、所有 Stage 与可达的 `Hooks`：此后再改 Stage 属性或登记钩子抛 `FlowConfigError`。Flow 级 `policies` 在 Stage 自身策略**之前**获取；Stage 尝试前还会叠加由上游 `next_limit` 合成的组策略（同 key 取更小容量，按 key 全局排序申请）。
+构造期静态校验：名称非空；至少一个 Stage；Stage 名唯一；`next_stages` 目标存在、不自指、不重复；无环（Kahn）；`entry` 非空、存在、无上游、无重复；`next_limit` 为正整数且配合 `next_stages`。`hooks` 必须是 `Hooks`，每个 Job / 钩子可调用对象的签名必须能接受 `Context`（`on_error` 还要能接受 `error`）。校验通过后冻结所有 Stage 的属性（`hooks` 不冻结，仍可在运行期增删监听器）：此后再改 Stage 属性抛 `FlowConfigError`。Flow 级 `policies` 在 Stage 自身策略**之前**获取；Stage 尝试前还会叠加由上游 `next_limit` 合成的组策略（同 key 取更小容量，按 key 全局排序申请）。
 
 `run_lease` 是驱动该 Flow 的 Run 租约秒数（默认 30，`None` 关闭租约，仅限单进程且不防重复驱动）。
 租约由引擎在驱动期间心跳续约，停止时释放。

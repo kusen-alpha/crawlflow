@@ -190,9 +190,11 @@ class Login(Stage[TaskState]):
     jobs = (session,)
 ```
 
-钩子拿到活 `Context`，应作为只读观察者使用；引擎不会合并钩子对 `state` 的修改。钩子异常默认隔离并记日志，
-`Hooks(strict=True)` 才按该层失败/重试路径传播。完整时点与映射见
-[Stage 契约](../guides/stages.md#生命周期钩子)。
+同一钩子位可叠加多个监听器（按注册顺序执行）；`Hooks` 支持 `remove(kind, fn)` / `clear(kind=None)`，运行期
+也可增删。钩子异常始终严格：任一监听器抛错即停止该槽位并进入该层失败/重试路径。`on_start` / `on_end` 是
+执行环节，钩子对 `state` 的写入随结果一起提交；`on_error` 只在最终失败/中断时触发一次，其写入随失败快照
+提交。Flow 的 `on_start` 仅在首次运行时触发，`on_end` 仅成功时触发，暂停/取消不触发 Flow 钩子。完整时点与
+语义见 [Stage 契约](../guides/stages.md#生命周期钩子)。
 
 ## 下一步
 

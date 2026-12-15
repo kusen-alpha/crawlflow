@@ -47,8 +47,8 @@
 
     ---
 
-    Flow / Stage / Job 各有 `on_start` / `on_end` / `on_error`；Stage 类体内可直接写带 `self` 的
-    `@job` 方法与钩子。钩子异常默认隔离，`strict=True` 按该层失败/重试路径传播。
+    Flow / Stage / Job 各有 `on_start` / `on_end` / `on_error`（支持多监听器与运行期增删）；Stage 类体内
+    可直接写带 `self` 的 `@job` 方法与钩子。钩子属于执行链，写入随结果提交，异常严格按该层失败/重试传播。
 
     [:octicons-arrow-right-24: Stage 契约](guides/stages.md)
 

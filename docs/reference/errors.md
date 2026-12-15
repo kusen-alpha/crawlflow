@@ -28,7 +28,7 @@ CrawlflowError
 
 | 异常 | 触发场景 | 建议处理 |
 | --- | --- | --- |
-| `FlowConfigError` | Flow 名称/Stage 名称为空或重复、`timeout<=0`、`on_error` 非法、`retry` 类型错误、`Policy` 参数非法、`next_stages` 指向未知 Stage/自身/重复、`entry` 为空或含未知/重复/有上游的 Stage、`next_limit` 非法、存在环、无法规范化为 Stage、`hooks` 非法或签名无法接受入参、重复登记钩子、`classmethod` Job、Flow 构建后修改已冻结的 Stage/钩子、Flow 未注册 | 修正流程定义，属于编程错误，不应在运行时捕获重试 |
+| `FlowConfigError` | Flow 名称/Stage 名称为空或重复、`timeout<=0`、`on_error` 非法、`retry` 类型错误、`Policy` 参数非法、`next_stages` 指向未知 Stage/自身/重复、`entry` 为空或含未知/重复/有上游的 Stage、`next_limit` 非法、存在环、无法规范化为 Stage、`hooks` 非法或签名无法接受入参、同一钩子位重复登记同一监听器、非可调用监听器、未知钩子 kind、`classmethod` Job、Flow 构建后修改已冻结的 Stage 属性、Flow 未注册 | 修正流程定义，属于编程错误，不应在运行时捕获重试 |
 | `RunExistsError` | `engine.run` / `engine.create` / `App.start` 使用已存在的 `run_id` | 换新 `run_id`，或对已有 Run 改用 `resume`/控制面指令 |
 | `RunNotFoundError` | 查询/续跑/写入事件或指令时 `run_id` 不存在；`App.resume` 传入未知 ID | 检查 ID 来源；控制面场景一般已转成 404 |
 | `RunLockedError` | `engine.run`/`engine.resume` 的租约认领失败，另一个进程或驱动者正在执行该 Run | 等待其停止（租约到期或主动释放）后再续跑；控制面会先转成 409 |
@@ -49,12 +49,26 @@ Job 内抛出的**任何异常**（包括 `StageTimeoutError` 与 `SubRunError`�
 先进入该 Job 的重试；耗尽后必需 Job 使 Stage 失败，`required=False` 只记录。随后 Stage 失败再进入
 Stage 级重试与 `on_error` 策略。
 
-`RunInterrupted` 例外：它表示协作式中断，Stage 被重置为 `pending`，不计入失败，也不触发 `on_error`。
+`RunInterrupted` 例外：它表示协作式中断，Stage 被重置为 `pending`，不计入 Stage 失败重试；但 Job 与 Stage
+的生命周期 `on_error` 钩子会在最终中断时各触发一次（写入随中断快照提交）。
 
-`ContractError` 是编程错误：引擎立即把运行置为 `failed`，**不重试**、**不应用 `on_error`**，并在
-`stage_failed` / `job_failed` 事件的 `data` 中写入 `"contract": true`。
+`ContractError` 是编程错误：引擎立即把运行置为 `failed`，**不重试**、**不应用 `on_error="skip"` 跳过**，
+并在 `stage_failed` / `job_failed` 事件的 `data` 中写入 `"contract": true`；Stage 生命周期 `on_error` 钩子
+仍会作为失败收尾触发一次。
 
-控制面自身抛出的 `ControlError` 不会被当作 Stage 失败，它们只影响单次 HTTP 请求。
+控制面自身抛出的 `ControlError` 不会被当作 Stage 失败，它们只影响单次 HTTP 请求。客户端可按状态码分支处理：
+
+```python
+from crawlflow import ConflictError, ControlError, ControlPlane
+
+control = ControlPlane(store=store)
+try:
+    control.retry(run_id="r1", stage="collect")
+except ConflictError as error:
+    log.info("retry rejected (HTTP 409): %s", error)
+except ControlError as error:
+    log.warning("control error %s: %s", error.status_code, error)
+```
 
 子 Run 的失败是**数据**：`ctx.join` 不抛异常，只返回 `RunSummary`；父 Stage 自行读取 `status`/`error`
 并决定是否抛错。若父 Stage 因此抛异常，则按本 Stage 的重试/失败策略处理。

@@ -25,7 +25,7 @@
 | `tests/test_app.py` | `App` 装配、worker、`start`/`resume`、崩溃恢复重排 |
 | `tests/test_registry.py` | 多 Flow 注册、引擎缓存、未知 Flow |
 | `tests/test_hooks.py` | `EventHooks` 监听器、默认隔离与 `strict=True` 传播 |
-| `tests/test_lifecycle_hooks.py` | 类体内 `self` 绑定、`Hooks` 注册/冻结、Flow/Stage/Job 触发时点、strict 传播、活对象与异步钩子 |
+| `tests/test_lifecycle_hooks.py` | 类体内 `self` 绑定、每个实例独立副本、`Hooks` 多监听器/运行期增删、Flow/Stage/Job 执行链与事件顺序、`on_error` 终态一次与状态提交、Flow 钩子语义、异步钩子 |
 | `tests/test_acceptance.py` | 端到端模拟：DAG 并行 + 子 Run + 限速 + 暂停/注入/恢复 + 游标 |
 | `tests/test_gevent_embedding.py` | 子进程 monkey-patch gevent 后运行混合流程 |
 | `tests/test_cross_process.py` | 两个子进程共享 SQLite：失败 → 指令 → 续跑成功 |

@@ -40,6 +40,44 @@ store = SQLiteStateStore(path="runs.db")           # 落盘、WAL、跨进程
 | `release_run(run_id=, owner=)` | 释放运行租约 |
 | `run_owner(run_id=)` | 当前有效租约持有者，否则 `None` |
 
+自定义后端需要实现上表的全部方法与 `command_lease` 属性；若只是加日志、指标或审计，可包装现有 store：
+
+```python
+from crawlflow import InMemoryStateStore, StateStore
+
+
+class AuditedStore:
+    """把事件追加转发给 inner，并记录审计日志。"""
+
+    def __init__(self, inner: StateStore) -> None:
+        self._inner = inner
+
+    def append_event(self, *, event):
+        stored = self._inner.append_event(event=event)
+        log.info("event %s seq=%s type=%s", stored.run_id, stored.seq, stored.type.value)
+        return stored
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+store: StateStore = AuditedStore(InMemoryStateStore())
+flow.build(store=store)
+```
+
+直接使用 store 读写（已有 `r1` 运行）：
+
+```python
+from crawlflow import CommandKind
+
+snapshot = store.snapshot(run_id="r1")
+events = store.events(run_id="r1", after_seq=0, limit=100)
+command = store.enqueue_command(run_id="r1", kind=CommandKind.START)
+claimed = store.claim_command(worker_id="w1")
+if claimed is not None:
+    store.complete_command(command_id=claimed.id, result="ok", worker_id="w1")
+```
+
 ## 快照与 CAS
 
 ```python
@@ -78,6 +116,15 @@ run_leases   (run_id PK, owner, expires_at)
 - `state` 序列化后与该行现有的 blob 比较，相同则不写该列（只更新 `status/version/updated_at/error`）；
 - `run_stages` 只 upsert 与库中内容不同的行；
 - 因此一个只推进状态的 Stage 不会重写大 `state`，减少 WAL 增长。
+
+```python
+from crawlflow import RunStatus
+
+snapshot = store.snapshot(run_id="r1")
+snapshot.status = RunStatus.PAUSED
+# state 未变化：SQLite 只更新 status/version/updated_at/error 列
+version = store.save_snapshot(snapshot=snapshot, expected_version=snapshot.version)
+```
 
 ## 事件游标
 
@@ -127,6 +174,21 @@ store = SQLiteStateStore(path="runs.db", command_lease=60.0)
   用 `busy_timeout`（默认 5 秒）等待。
 - 状态按运行隔离；不要两个引擎同时对同一 `run_id` 调 `save_snapshot`，那会引发 CAS 冲突。
 - 事件与快照分表，`append_event` 与 `save_snapshot` 各自独立事务，不保证二者原子。
+
+并发写入同一 Run 时显式处理 CAS 冲突：
+
+```python
+from crawlflow import SnapshotConflictError
+
+while True:
+    snapshot = store.snapshot(run_id="r1")
+    snapshot.state["count"] = snapshot.state.get("count", 0) + 1
+    try:
+        store.save_snapshot(snapshot=snapshot, expected_version=snapshot.version)
+        break
+    except SnapshotConflictError:
+        continue   # 重新读取最新快照再合并
+```
 
 ## 其他约束
 

@@ -64,6 +64,20 @@ api.include_router(service.router(prefix="/runs"))
 
 worker 线程数与执行器线程数相互独立：worker 只负责认领并触发一次 `resume`，真正的并行度由执行器决定。
 
+按并发需求显式配置执行器与 worker：
+
+```python
+from crawlflow import App, Executor
+
+executor = Executor(max_workers=12)        # 真正跑 Stage / 子 Run 的线程池
+service = App(
+    store=store,
+    flows=[flow],
+    workers=4,                             # 指令轮询线程；可小于执行器线程数
+    executor=executor,
+)
+```
+
 ## 单机 vs 多进程
 
 - `SQLiteStateStore` 支持**同一主机**多进程：WAL + `BEGIN IMMEDIATE` 事务，指令用 `claim_command`
@@ -74,6 +88,33 @@ worker 线程数与执行器线程数相互独立：worker 只负责认领并触
 - 协调器（`Coordinator`）是**进程内**的：限速/并发/互斥只在该进程的执行器内生效。多进程部署时，
   各进程各自计数，不保证全局限速。
 
+同机多进程 worker 的最小装配（每个进程使用唯一 `worker_id`）：
+
+```python
+import threading
+
+from crawlflow import SQLiteStateStore
+from crawlflow.worker import run_worker
+
+store = SQLiteStateStore(path="runs.db", command_lease=60.0)
+engine = flow.build(store=store, run_lease=30.0)
+stop = threading.Event()
+thread = threading.Thread(
+    target=run_worker,
+    kwargs={
+        "store": store,
+        "worker_id": "worker-1",
+        "runner": lambda command: engine.resume(run_id=command.run_id),
+        "interval": 1.0,
+        "stop": stop,
+    },
+    name="worker-1",
+    daemon=True,
+)
+thread.start()
+# 退出前：stop.set(); thread.join()
+```
+
 ## 崩溃恢复
 
 - 运行中进程崩溃后，`runs` 里的 `running` 记录仍然存在，但其运行租约不再续约。`App` 的回收线程
@@ -81,6 +122,20 @@ worker 线程数与执行器线程数相互独立：worker 只负责认领并触
 - `run_lease=None` 关闭租约，此时回收依赖进程内状态，**仅限单进程**部署。
 - 已认领但未完成的指令在 `command_lease` 到期后被重新认领；未设租约时需人工重置。
 - Stage 中途崩溃不会提交其 `state`：`ctx.acquire` 资源在恢复时按需重建。
+
+崩溃恢复依赖两个租约参数，长任务按实际耗时留足余量：
+
+```python
+service = App(
+    store=SQLiteStateStore(
+        path="runs.db",
+        command_lease=60.0,     # 已认领指令的租约；崩溃后到期可被其他 worker 接管
+    ),
+    flows=[flow],
+    workers=4,
+    run_lease=30.0,             # 运行租约；到期后回收线程把 running 运行重新入队
+)
+```
 
 ## gevent / 协程兼容
 
@@ -92,7 +147,20 @@ worker 线程数与执行器线程数相互独立：worker 只负责认领并触
   `parallel` 组内每个 Job 同理。
 - `StageTimeoutError` 用于把 Job/Stage 超时转成普通失败；配合可取消实现使用，避免线程泄漏。
 - 生命周期钩子同步执行：Flow 钩子占用驱动线程，Stage / Job 钩子占用该 Stage 的任务线程；
-  钩子内避免长时间阻塞，异常默认隔离并记日志（`Hooks(strict=True)` 才进入该层失败路径）。
+  钩子内避免长时间阻塞。钩子异常始终严格：任一监听器抛错即停止该槽位并按该层失败/重试路径传播
+  （`on_error` 自身异常除外，只记日志不覆盖原错误）。
+
+在 gevent 进程中需先 monkey patch，再导入/创建 store：
+
+```python
+from gevent import monkey
+
+monkey.patch_all()
+
+from crawlflow import SQLiteStateStore
+
+store = SQLiteStateStore(path="runs.db", busy_timeout=10.0)
+```
 
 ## 安全
 
@@ -104,9 +172,30 @@ worker 线程数与执行器线程数相互独立：worker 只负责认领并触
 - `run_id` 由调用方提供时，应在上层做命名空间隔离，避免跨租户枚举。
 - 不要依赖控制面做多租户隔离；在网关层完成租户与路由。
 
+最小回环部署示例：
+
+```python
+import uvicorn
+
+# api 来自上文「推荐装配」；仅监听回环，由同机反向代理负责 TLS 与认证
+uvicorn.run(api, host="127.0.0.1", port=8000)
+```
+
 ## 资源与运维
 
 - 事件增长无上限，除非设置 `SQLiteStateStore(max_events_per_run=N)`；长期运行建议设置。
 - SQLite 文件随事件与快照增长，配合 WAL 需监控 `-wal`/`-shm` 文件大小。
 - `store.runs(limit=...)` 与控制面 `limit` 上限为 1000，避免一次拉取过多。
 - 日志走 `logging`，命名空间 `crawlflow.*`（如 `crawlflow.app`、`crawlflow.engine`）。
+
+长期运行时建议限制事件保留量并放宽 SQLite 等待：
+
+```python
+from crawlflow import SQLiteStateStore
+
+store = SQLiteStateStore(
+    path="runs.db",
+    max_events_per_run=100_000,   # 仅保留每个 Run 最近 N 条事件
+    busy_timeout=10.0,            # 高频写入时等待锁的超时（秒）
+)
+```
