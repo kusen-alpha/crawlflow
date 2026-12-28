@@ -1,19 +1,23 @@
 # crawlflow
 
-**Composable workflow orchestration for Python.** Define an ordered plan of `Stage`s and `Job`s, persist every transition, pause or retry a run, coordinate concurrency with rate limits, suspend on external signals, and expose the whole thing through a versioned REST control plane.
+**Durable, embeddable workflow orchestration for Python.**
+
+crawlflow turns business processes into explicit `Flow` -> `Stage` -> `Job` plans with persisted state, resumable runs, scoped resources, and an optional versioned REST control plane. The kernel uses only the Python standard library; FastAPI is an optional extra for the HTTP service and built-in console.
 
 [![CI](https://github.com/kusen-alpha/crawlflow/actions/workflows/ci.yml/badge.svg)](https://github.com/kusen-alpha/crawlflow/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](https://www.python.org/)
+[![License: Proprietary](https://img.shields.io/badge/license-Proprietary-lightgrey)](#license)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 ## Why crawlflow
 
 - **Declarative execution plans.** A `Flow` starts at an entry `Stage`; tuple-valued `next_stages` run in declaration order, while `parallel(...)` groups run concurrently in their own thread or process pools.
-- **State that survives.** Snapshots, events, commands, signals, and resource leases are stored through a pluggable `StateStore`. Ship with in-memory state for scripts or SQLite for durable, resumable runs.
-- **Operable by design.** Pause, resume, cancel, retry a failed stage, inject state, wait for external approval, and stream events—all through a typed Python control plane, a versioned REST API, or the built-in single-file console.
-- **Isolation where you need it.** Run the entry stage or any parallel group in a `process` pool with strict timeout, cancellation, and crash semantics. Sync functions and `async def` jobs can be mixed freely.
-- **Zero core dependencies.** The kernel uses only the Python standard library. FastAPI is an optional extra for the HTTP control plane and console.
+- **State that survives.** Snapshots, events, commands, signals, and resource leases are stored through a pluggable `StateStore`. Use in-memory state for scripts or SQLite for durable, resumable runs.
+- **Operable by design.** Pause, resume, cancel, retry a failed stage, inject state, wait for external approval, and stream events through a typed Python control plane, a versioned REST API, or the built-in single-file console.
+- **Isolation where you need it.** Run the entry stage or any parallel group in a process pool with strict timeout, cancellation, and crash semantics. Sync functions and `async def` jobs mix freely.
+- **Explicit resource lifecycle.** `run`, `task`, and `app` scopes manage live objects with LIFO cleanup; serializable `ResourceRef`s rebuild them after resume or in another process.
+- **Zero core dependencies.** Only the standard library is required at runtime.
 
 ## Quickstart
 
@@ -65,9 +69,25 @@ print(snapshot.state["published"])  # 2
 
 `state` holds serializable values only. Live objects such as clients or sessions belong in `ctx.runtime` or a resource scope managed with `ctx.acquire(...)` and `ctx.resolve(...)`.
 
+## Core Model
+
+```text
+Flow(name="etl", entry=Extract)
+  Extract ──> parallel(TransformA, TransformB) ──> Load
+```
+
+| Building block | Responsibility |
+| --- | --- |
+| `Flow` | Entry stage plus the `next_stages` plan tree; validates names, cycles, pools, hooks, and process definitions at build time. |
+| `Stage` | Ordered plan of `Job`s; serial tuples execute in order, `parallel(...)` groups execute in their own pools. |
+| `Job` | The unit of work with `timeout`, `retry`, `on_error`, and lifecycle hooks; sync or `async def`. |
+| `Context` | Shared serializable `state`, live `runtime`, resource scopes, checkpoints, signals, and custom events. |
+| `StateStore` | Snapshots, events, commands, signals, and leases through `InMemoryStateStore` or `SQLiteStateStore`. |
+| `App` | Long-running service layer: scheduling, admission, worker pool, registry, maintenance, REST router, and optional `/ui`. |
+
 ## Stage & Job Plans
 
-A `Stage` is an ordered plan of `Job`s. Jobs can be plain functions or `async def` methods, with per-job timeouts, retries, lifecycle hooks, and failure policies:
+Jobs can be plain functions or `async def` methods, with per-job timeouts, retries, lifecycle hooks, and failure policies:
 
 ```python
 from crawlflow import RetryPolicy, Stage, job, parallel
@@ -135,7 +155,7 @@ The router provides:
 - ETag/`If-Match` concurrency control and `Idempotency-Key` support
 - Optional auth dependency and a single-file console mounted at `/ui` when `ui=True`
 
-Without FastAPI installed, the core engine remains fully usable.
+Without FastAPI installed, the core engine remains fully usable. See [examples/console_demo.py](examples/console_demo.py) for a complete runnable console demo with approval and retry flows.
 
 ## Resources & Lifecycle
 
@@ -148,16 +168,33 @@ Without FastAPI installed, the core engine remains fully usable.
 
 ## Documentation
 
-- [Documentation home](docs/index.md)
-- Getting started: [install](docs/getting-started/install.md) -> [first flow](docs/getting-started/quickstart.md)
-- Guides: [stages](docs/guides/stages.md), [hooks](docs/guides/hooks.md), [resources](docs/guides/resources.md), [concurrency](docs/guides/concurrency.md), [state stores](docs/guides/state-stores.md), [control plane](docs/guides/control-plane.md), [observability](docs/guides/observability.md), [deployment](docs/guides/deployment.md)
-- Reference: [Python API](docs/reference/python-api.md), [errors](docs/reference/errors.md), [state machine](docs/reference/state-machine.md)
-- Design: [architecture](docs/design/architecture.md), [decisions](docs/design/decisions.md)
-- Examples: [examples/console_demo.py](examples/console_demo.py)
+| Goal | Start here |
+| --- | --- |
+| First run | [Install](docs/getting-started/install.md) -> [First flow](docs/getting-started/quickstart.md) |
+| Model workflows | [Stages and jobs](docs/guides/stages.md), [Hooks](docs/guides/hooks.md) |
+| Persist and resume | [State stores](docs/guides/state-stores.md), [State machine](docs/reference/state-machine.md) |
+| Control and deploy | [Control plane](docs/guides/control-plane.md), [Deployment](docs/guides/deployment.md), [Observability](docs/guides/observability.md) |
+| Coordinate concurrency | [Concurrency and waits](docs/guides/concurrency.md) |
+| Manage live objects | [Resources and lifecycle](docs/guides/resources.md) |
+| Read the contracts | [Python API](docs/reference/python-api.md), [Errors](docs/reference/errors.md) |
+| Understand internals | [Architecture](docs/design/architecture.md), [Decisions](docs/design/decisions.md) |
 
 ## Scope & Boundaries
 
 crawlflow targets single-host orchestration with explicit, inspectable state. Distributed scheduling, cross-host locks, Redis storage backends, multi-version flow hot deployment, and webhook/outbox delivery are intentionally left to the host or deployment layer. In-process `Policy` coordination applies within one process; use external locks when scaling across processes. The HTTP control plane is unauthenticated by default unless you supply an `auth` dependency.
+
+## Development & Contributing
+
+```bash
+pip install -e ".[dev,docs]"
+
+ruff check .
+mypy src
+pytest -q --cov=crawlflow --cov-report=term --cov-fail-under=100
+mkdocs build --strict
+```
+
+See [Contributing](docs/contributing/index.md) for conventions, change-impact guidance, and the full pre-commit checklist.
 
 ## Ecosystem
 
@@ -166,4 +203,4 @@ crawlflow targets single-host orchestration with explicit, inspectable state. Di
 
 ## License
 
-Proprietary. See `pyproject.toml` for package metadata.
+Proprietary. See [pyproject.toml](pyproject.toml) for package metadata.
