@@ -4,9 +4,9 @@ import threading
 import time
 from typing import Any
 
-from helpers import chain, wait_until
+from helpers import chain, stage, wait_until
 
-from crawlflow import App, InMemoryStateStore, RunStatus, StageStatus, stage
+from crawlflow import App, InMemoryStateStore, RunStatus, StageStatus
 
 
 def _status(store: InMemoryStateStore, run_id: str) -> RunStatus | None:

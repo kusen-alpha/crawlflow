@@ -3,9 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from helpers import chain
+from helpers import chain, stage
 
-from crawlflow import Executor, Flow, FlowConfigError, InMemoryStateStore, stage
+from crawlflow import Executor, Flow, FlowConfigError, InMemoryStateStore
 from crawlflow.registry import FlowRegistry
 
 

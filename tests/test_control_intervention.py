@@ -70,42 +70,6 @@ def test_pause_rejects_non_running_run(store: Any) -> None:
 
 
 
-@pytest.fixture
-def client(store: Any) -> Any:
-    pytest.importorskip("fastapi")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from crawlflow.control.fastapi import build_router
-
-    app = FastAPI()
-    app.include_router(build_router(control=ControlPlane(store=store)))
-    return TestClient(app)
-
-
-def test_fastapi_pause_resume_inject(client: Any, store: Any) -> None:
-    store.create_run(snapshot=make_snapshot(run_id="r1", status=RunStatus.RUNNING, state={}))
-
-    paused = client.post("/runs/r1/pause")
-    assert paused.status_code == 202
-    assert paused.json()["status"] == "paused"
-
-    resumed = client.post("/runs/r1/resume")
-    assert resumed.status_code == 202
-    assert resumed.json()["status"] == "running"
-
-    patched = client.patch("/runs/r1/state", json={"state": {"k": 1}})
-    assert patched.status_code == 200
-    assert patched.json()["state"] == {"k": 1}
-
-    stale = client.patch(
-        "/runs/r1/state", json={"state": {"k": 2}, "expected_version": 999}
-    )
-    assert stale.status_code == 409
-
-    assert client.post("/runs/missing/pause").status_code == 404
-
-
 def test_transition_retries_after_a_snapshot_conflict() -> None:
     store = _ConflictStore(fail_saves=1)
     store.create_run(snapshot=make_snapshot(run_id="r1", status=RunStatus.RUNNING))

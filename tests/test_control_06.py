@@ -63,12 +63,12 @@ def test_runs_label_validation_and_detail_payload() -> None:
     )
     _run(store, labels={"tenant": "a"}, priority=4, waits=[wait])
     control = ControlPlane(store=store)
-    assert control.runs(labels={"tenant": "a"})[0]["labels"] == {"tenant": "a"}
-    assert control.runs(labels={"tenant": "a"})[0]["priority"] == 4
+    assert control.runs_page(labels={"tenant": "a"})["items"][0]["labels"] == {"tenant": "a"}
+    assert control.runs_page(labels={"tenant": "a"})["items"][0]["priority"] == 4
     with pytest.raises(ControlError, match="labels must map"):
-        control.runs(labels=["tenant:a"])  # type: ignore[arg-type]
+        control.runs_page(labels=["tenant:a"])  # type: ignore[arg-type]
     with pytest.raises(ControlError, match="labels must map"):
-        control.runs(labels={"tenant": 1})  # type: ignore[dict-item]
+        control.runs_page(labels={"tenant": 1})  # type: ignore[dict-item]
     detail = control.run(run_id="r1")
     assert detail["labels"] == {"tenant": "a"}
     assert detail["priority"] == 4
@@ -106,23 +106,23 @@ def test_signal_validation_and_wakes_waiting() -> None:
     clock = [10.0]
     control = ControlPlane(store=store, clock=lambda: clock[0])
     with pytest.raises(ControlError, match="non-empty string"):
-        control.signal(run_id="r1", name="")
+        control.signal_receipt(run_id="r1", name="")
     with pytest.raises(NotFoundError):
-        control.signal(run_id="missing", name="x")
+        control.signal_receipt(run_id="missing", name="x")
     with pytest.raises(ConflictError, match="cannot signal"):
-        control.signal(run_id="done", name="x")
+        control.signal_receipt(run_id="done", name="x")
     with pytest.raises(ControlError, match="not serializable"):
-        control.signal(run_id="r1", name="x", payload=object())
+        control.signal_receipt(run_id="r1", name="x", payload=object())
 
     # A non-matching signal is buffered without waking the run.
-    buffered = control.signal(run_id="r1", name="other", payload=1)
-    assert buffered["status"] == "waiting"
+    buffered = control.signal_receipt(run_id="r1", name="other", payload=1)
+    assert buffered["run"]["status"] == "waiting"
     snapshot = store.snapshot(run_id="r1")
     assert snapshot is not None and snapshot.status is RunStatus.WAITING
     assert len(store.pending_signals(run_id="r1")) == 1
 
-    woke = control.signal(run_id="r1", name="approve", payload={"ok": True})
-    assert woke["status"] == "running"
+    woke = control.signal_receipt(run_id="r1", name="approve", payload={"ok": True})
+    assert woke["run"]["status"] == "running"
     snapshot = store.snapshot(run_id="r1")
     assert snapshot is not None and snapshot.waits == []
     events = store.events(run_id="r1")
@@ -133,15 +133,20 @@ def test_signal_validation_and_wakes_waiting() -> None:
 def test_signal_store_error_mapping() -> None:
     class _RejectingStore(InMemoryStateStore):
         def add_signal(
-            self, *, run_id: str, name: str, payload: Any = None
-        ) -> SignalRecord:
+            self,
+            *,
+            run_id: str,
+            name: str,
+            payload: Any = None,
+            signal_id: str | None = None,
+        ) -> tuple[SignalRecord, bool]:
             raise CrawlflowError("mailbox broke")
 
     store = _RejectingStore()
     _run(store)
     control = ControlPlane(store=store)
     with pytest.raises(NotFoundError, match="mailbox broke"):
-        control.signal(run_id="r1", name="x")
+        control.signal_receipt(run_id="r1", name="x")
 
 
 def test_expire_wait_branches() -> None:
@@ -155,7 +160,8 @@ def test_expire_wait_branches() -> None:
         control.expire_wait(run_id="missing", name="approve", deadline=50.0)
     assert control.expire_wait(run_id="running", name="approve", deadline=50.0) is None
     # Pending signal wins over the deadline.
-    signal = store.add_signal(run_id="waiting", name="approve", payload=1)
+    signal, created = store.add_signal(run_id="waiting", name="approve", payload=1)
+    assert created is True
     assert control.expire_wait(run_id="waiting", name="approve", deadline=50.0) is None
     store.ack_signals(signal_ids=[signal.id])
     # Non-matching wait names are ignored.
@@ -226,8 +232,8 @@ def test_wake_waiting_conflict_retry_and_exhaustion() -> None:
     flaky = _FlakyStore(1)
     _run(flaky, status=RunStatus.WAITING, waits=[wait])
     control = ControlPlane(store=flaky)
-    result = control.signal(run_id="r1", name="approve", payload=1)
-    assert result["status"] == "running"
+    result = control.signal_receipt(run_id="r1", name="approve", payload=1)
+    assert result["run"]["status"] == "running"
 
     exhausted = _FlakyStore(3)
     _run(exhausted, status=RunStatus.WAITING, waits=[wait])
@@ -304,17 +310,17 @@ def http_client() -> Any:
     )
     app_obj.open()
     api = FastAPI()
-    api.include_router(app_obj.router())
+    api.include_router(app_obj.api_router())
     try:
         yield TestClient(api), app_obj, store
     finally:
         app_obj.close()
 
 
-def test_fastapi_labels_query_and_start_fields(http_client: Any) -> None:
+def test_rest_labels_query_and_start_fields(http_client: Any) -> None:
     client, app_obj, store = http_client
     first = client.post(
-        "/runs",
+        "/api/v1/runs",
         json={
             "flow": "waitflow",
             "run_id": "r1",
@@ -326,7 +332,7 @@ def test_fastapi_labels_query_and_start_fields(http_client: Any) -> None:
     assert first.json()["labels"] == {"tenant": "a", "kind": "tax"}
     assert first.json()["priority"] == 3
     second = client.post(
-        "/runs",
+        "/api/v1/runs",
         json={
             "flow": "waitflow",
             "run_id": "r2",
@@ -336,10 +342,10 @@ def test_fastapi_labels_query_and_start_fields(http_client: Any) -> None:
     )
     assert second.status_code == 202
     assert second.json()["status"] == "queued"
-    label = client.get("/runs", params={"label": ["tenant:a", "kind:tax"]})
+    label = client.get("/api/v1/runs", params={"label": ["tenant:a", "kind:tax"]})
     assert label.status_code == 200
-    assert [item["run_id"] for item in label.json()] == ["r1"]
-    bad = client.get("/runs", params={"label": "malformed"})
+    assert [item["run_id"] for item in label.json()["items"]] == ["r1"]
+    bad = client.get("/api/v1/runs", params={"label": "malformed"})
     assert bad.status_code == 400
     # wait until r1 is waiting, then complete it via the signal endpoint
     deadline = time.time() + 3
@@ -350,7 +356,7 @@ def test_fastapi_labels_query_and_start_fields(http_client: Any) -> None:
         time.sleep(0.02)
     assert store.snapshot(run_id="r1").status is RunStatus.WAITING  # type: ignore[union-attr]
     signaled = client.post(
-        "/runs/r1/signals/approve", json={"payload": {"ok": True}}
+        "/api/v1/runs/r1/signals/approve", json={"payload": {"ok": True}}
     )
     assert signaled.status_code == 202
     deadline = time.time() + 3
@@ -360,16 +366,16 @@ def test_fastapi_labels_query_and_start_fields(http_client: Any) -> None:
             break
         time.sleep(0.02)
     assert store.snapshot(run_id="r1").state["answer"] == {"ok": True}  # type: ignore[union-attr]
-    conflict = client.post("/runs/r1/signals/approve", json={"payload": 1})
+    conflict = client.post("/api/v1/runs/r1/signals/approve", json={"payload": 1})
     assert conflict.status_code == 409
-    missing = client.post("/runs/missing/signals/approve", json={"payload": 1})
+    missing = client.post("/api/v1/runs/missing/signals/approve", json={"payload": 1})
     assert missing.status_code == 404
     bad_payload = client.post(
-        "/runs/r2/signals/approve", json={"payload": "not-serializable"}
+        "/api/v1/runs/r2/signals/approve", json={"payload": "not-serializable"}
     )
     assert bad_payload.status_code == 400
     invalid = client.post(
-        "/runs", json={"flow": "waitflow", "run_id": "r3", "delay": -1}
+        "/api/v1/runs", json={"flow": "waitflow", "run_id": "r3", "delay": -1}
     )
     assert invalid.status_code == 400
     assert app_obj.flows() == ["waitflow"]

@@ -4,8 +4,36 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from crawlflow import Flow, RunSnapshot, RunStatus, StageSnapshot
+from crawlflow import (
+    Flow,
+    Hooks,
+    Job,
+    RunSnapshot,
+    RunStatus,
+    Stage,
+    StageSnapshot,
+)
 from crawlflow.stage import as_stage
+
+
+def stage(
+    *,
+    name: str | None = None,
+    policies: tuple[Any, ...] = (),
+    hooks: Hooks[Any] | None = None,
+) -> Callable[[Callable[[Any], Any]], Stage[Any]]:
+    """Test-only one-job Stage decorator built on the public Stage/Job API."""
+
+    def decorate(fn: Callable[[Any], Any]) -> Stage[Any]:
+        resolved = name if name is not None else getattr(fn, "__name__", "")
+        return Stage(
+            name=resolved,
+            jobs=(Job(fn, name=resolved),),
+            policies=policies,
+            hooks=hooks,
+        )
+
+    return decorate
 
 
 def link(*stages: Any) -> Any:

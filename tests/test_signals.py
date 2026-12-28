@@ -57,7 +57,7 @@ def test_wait_signal_end_to_end() -> None:
         snap = _wait_for_status(store, "r1", RunStatus.WAITING)
         assert len(snap.waits) == 1
         assert snap.waits[0].name == "approve"
-        app.control.signal(run_id="r1", name="approve", payload={"ok": True})
+        app.control.signal_receipt(run_id="r1", name="approve", payload={"ok": True})
         deadline = time.time() + 5
         while time.time() < deadline:
             snap = store.snapshot(run_id="r1")
@@ -79,7 +79,7 @@ def test_early_signal_is_buffered() -> None:
     app.open()
     try:
         app.start(flow="waitflow", run_id="r1")
-        app.control.signal(run_id="r1", name="approve", payload=42)
+        app.control.signal_receipt(run_id="r1", name="approve", payload=42)
         deadline = time.time() + 5
         while time.time() < deadline:
             snap = store.snapshot(run_id="r1")
@@ -101,7 +101,7 @@ def test_signal_buffered_while_queued() -> None:
     try:
         queued = app.start(flow="waitflow", run_id="r1", delay=0.1)
         assert queued.status is RunStatus.QUEUED
-        app.control.signal(run_id="r1", name="approve", payload="early")
+        app.control.signal_receipt(run_id="r1", name="approve", payload="early")
         assert store.snapshot(run_id="r1").status is RunStatus.QUEUED  # type: ignore[union-attr]
         deadline = time.time() + 5
         while time.time() < deadline:
@@ -178,7 +178,7 @@ def test_parallel_jobs_wait_for_distinct_signals() -> None:
             for item in snap.waits:
                 seen_waits.add(item.name)
                 if item.name not in signaled:
-                    app.control.signal(run_id="r1", name=item.name, payload=item.name)
+                    app.control.signal_receipt(run_id="r1", name=item.name, payload=item.name)
                     signaled.add(item.name)
             time.sleep(0.02)
         final = store.snapshot(run_id="r1")
@@ -205,8 +205,8 @@ def test_same_name_signals_delivered_fifo_and_reservations_skipped() -> None:
     try:
         app.start(flow="fifo", run_id="r1")
         _wait_for_status(store, "r1", RunStatus.WAITING)
-        app.control.signal(run_id="r1", name="approve", payload=1)
-        app.control.signal(run_id="r1", name="approve", payload=2)
+        app.control.signal_receipt(run_id="r1", name="approve", payload=1)
+        app.control.signal_receipt(run_id="r1", name="approve", payload=2)
         deadline = time.time() + 5
         while time.time() < deadline:
             snap = store.snapshot(run_id="r1")
@@ -250,7 +250,7 @@ def test_wait_at_least_once_redelivery_on_failure() -> None:
     try:
         app.start(flow="redeliver", run_id="r1")
         _wait_for_status(store, "r1", RunStatus.WAITING)
-        app.control.signal(run_id="r1", name="approve", payload="token")
+        app.control.signal_receipt(run_id="r1", name="approve", payload="token")
         deadline = time.time() + 5
         while time.time() < deadline:
             snap = store.snapshot(run_id="r1")
@@ -305,7 +305,7 @@ def test_stage_hooks_wait() -> None:
                 break
             for item in snap.waits:
                 if item.name not in signaled:
-                    app.control.signal(run_id="r1", name=item.name, payload=item.name)
+                    app.control.signal_receipt(run_id="r1", name=item.name, payload=item.name)
                     signaled.add(item.name)
             time.sleep(0.02)
         final = store.snapshot(run_id="r1")
@@ -373,8 +373,8 @@ def test_wake_without_slot_queues_until_capacity_frees() -> None:
         app.start(flow="slow", run_id="blocker")
         assert blocker_started.wait(2)
         assert store.snapshot(run_id="blocker").status is RunStatus.RUNNING  # type: ignore[union-attr]
-        woke = app.control.signal(run_id="waiter", name="go", payload="done")
-        assert woke["status"] == "queued"
+        woke = app.control.signal_receipt(run_id="waiter", name="go", payload="done")
+        assert woke["run"]["status"] == "queued"
         assert store.snapshot(run_id="waiter").status is RunStatus.QUEUED  # type: ignore[union-attr]
         release.set()
         deadline = time.time() + 5

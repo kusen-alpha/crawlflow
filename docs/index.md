@@ -7,7 +7,7 @@
 <div class="crawlflow-hero">
   <img class="crawlflow-hero__logo" src="assets/logo.svg" alt="">
   <p class="crawlflow-hero__title">crawlflow</p>
-  <p class="crawlflow-hero__tagline">可嵌入的事件流引擎。<br>一条 Flow 是从入口沿 next_stages 展开的 Stage 计划：元组后继串行、parallel 后继组并行；每个 Stage 是串行 Job 与 parallel 组构成的执行计划；<br>thread/process 双后端、Policy 限速限并发、wait/signal、资源清理、标签准入与延迟调度；<br>可暂停/注入/恢复与 Job 级续跑，状态持久化、事件按游标拉取、经可选 HTTP 控制面与内置控制台查看干预。</p>
+  <p class="crawlflow-hero__tagline">可嵌入的事件流引擎。<br>Flow 沿 next_stages 展开 Stage 计划，Stage 内是串行与并行 Job；支持 thread/process 双后端、Policy 协调、持久化 wait/signal 与事件流；<br>三级资源作用域、ResourceRef 与租约、App 生命周期与维护任务，让长驻服务可控、可续跑。</p>
   <p class="crawlflow-hero__actions">
     <a class="md-button md-button--primary" href="getting-started/install/">开始使用</a>
     <a class="md-button" href="getting-started/quickstart/">第一个流程</a>
@@ -30,8 +30,8 @@
     ---
 
     `Flow(name=..., entry=...)` 从入口沿各 Stage 的 `next_stages` 执行后继计划：元组按声明顺序串行，
-    `parallel(...)` 组并发（上限写在组上：`parallel(a, b, max_workers=2)`，`None` 同时启动全部后继）；每个成功后继再展开自己的计划。
-    构建期校验 Stage 名称非空且唯一、环/重复、Stage / Job 配置、并发上限、钩子签名与 process 定义可还原性；
+    `parallel(...)` 组在组自己的线程池或进程池中并发（`parallel(a, b, max_workers=2, executor=...)`，`max_workers` 为组池容量，`None` 时等于待运行条目数，`executor` 默认 `thread`）；`Flow(entry_executor="process")` 可把入口 Stage 放入子进程执行；每个成功后继再展开自己的计划。
+    构建期校验 Stage 名称非空且唯一、环/重复、Stage / Job 配置、并发上限、嵌套 process、钩子签名与 process 定义可还原性；
     `Flow.describe()` 按计划顺序列出 Stage、Job 与后继。
 
     [:octicons-arrow-right-24: Stage 契约](guides/stages.md)
@@ -40,7 +40,7 @@
 
     ---
 
-    一个 Stage 是一份有序 Job 计划：串行 Job 逐步执行，`parallel(...)` 分组并发（`max_workers=None` 同时启动，
+    一个 Stage 是一份有序 Job 计划：串行 Job 逐步执行，`parallel(...)` 分组并发（组拥有自己的线程池或进程池，容量为 `max_workers`；`None` 时等于待运行 Job 数，
     `max_workers=1` 退化为声明顺序）。
     Job 是真实执行逻辑，各自设置 `retry` / `timeout` / `on_error`（`abort` 或 `skip`）；
     失败续跑默认跳过已成功 Job。
@@ -54,7 +54,7 @@
     Flow / Stage / Job 各有 `on_start` / `on_end` / `on_error`（支持多监听器与运行期增删）；Stage 类体内
     可直接写带 `self` 的 `@job` 方法与钩子。钩子属于执行链，写入随结果提交，异常严格按该层失败/重试传播。
 
-    [:octicons-arrow-right-24: Stage 契约](guides/stages.md)
+    [:octicons-arrow-right-24: 生命周期钩子](guides/hooks.md)
 
 -   :material-pause-circle-outline:{ .lg .middle } __暂停、注入与恢复__
 
@@ -74,6 +74,24 @@
 
     [:octicons-arrow-right-24: 状态存储](guides/state-stores.md)
 
+-   :material-package-variant-closed:{ .lg .middle } __资源作用域与句柄__
+
+    ---
+
+    `run` / `task` / `app` 三级资源作用域：Job 尝试结束强制清理，App 作用域跨 Run 共享并在关闭时释放。
+    可序列化的 `ResourceRef` 配合 resolver 身份校验，在续跑或另一进程重建活对象；可选同存储持久租约。
+
+    [:octicons-arrow-right-24: 资源与生命周期](guides/resources.md)
+
+-   :material-lifebuoy:{ .lg .middle } __App 生命周期与维护任务__
+
+    ---
+
+    `App.close(timeout=)` 按序取消活跃 Run、等待线程、排空执行器并释放运行与 App 资源；超时拒绝释放可重试。
+    `App.add_maintenance` 提供异常隔离的单进程周期任务运行器（清理、巡检、缓存刷新）。
+
+    [:octicons-arrow-right-24: 资源与生命周期](guides/resources.md#app-生命周期与资源释放)
+
 -   :material-chip:{ .lg .middle } __thread / process 双执行后端__
 
     ---
@@ -90,7 +108,7 @@
     `ctx.wait` 持久化挂起、`control.signal` 投递信号（早到缓存/FIFO/超时/至少一次）；Run 带
     `labels` / `priority`，支持 `delay`、`max_active_runs`、标签限流与非阻塞退避重试。
 
-    [:octicons-arrow-right-24: 控制面与重试](guides/control-plane.md)
+    [:octicons-arrow-right-24: 并发与等待](guides/concurrency.md)
 
 -   :material-scale-balance:{ .lg .middle } __协调与可观测性__
 
@@ -100,7 +118,7 @@
     `ctx.emit` 自定义事件、`EventHooks.subscribe` 订阅、日志上下文把 `run_id` / `stage` / `job` / `attempt`
     传播到线程、async 与子进程。
 
-    [:octicons-arrow-right-24: Stage 契约](guides/stages.md)
+    [:octicons-arrow-right-24: 并发与等待](guides/concurrency.md) · [:octicons-arrow-right-24: 可观测性](guides/observability.md)
 
 </div>
 
@@ -136,7 +154,7 @@ class Upload(Stage[TaskState]):
         upload(ctx.state["cookies"], bucket="primary")
         ctx.state["uploaded"] = True
 
-    @job(name="backup", timeout=60, on_error="skip")   # 失败只记录，不拖垮 Stage
+    @job(name="backup", timeout=60, on_error="skip")   # 失败只记录，不影响 Stage 成功
     def backup(self, ctx: Context[TaskState]) -> None:
         upload(ctx.state["cookies"], bucket="backup")
 
@@ -180,18 +198,20 @@ engine = flow.build(store=SQLiteStateStore(path="runs.db"))
 snapshot = engine.run(run_id="task-1", initial_state={"task_id": "task-1"})
 ```
 
-后台执行与干预：用 `App` 装配 worker 与控制面，`POST /runs` 只入队并返回 202，
-`POST /runs/{id}/pause`、`PATCH /runs/{id}/state`、`POST /runs/{id}/resume` 完成“暂停→注入→恢复”，
-`POST /runs/{id}/stages/{stage}/retry?mode=` 重试失败 Stage。
+> 示例中的 `open_session`、`fetch_cookies`、`parse`、`upload` 为业务占位函数；可直接运行的最小示例见 [安装](getting-started/install.md)。
+
+后台执行与干预：用 `App` 装配 worker 与控制面，`POST /api/v1/runs` 只入队并返回 202，
+`POST /api/v1/runs/{id}/pause`、`PATCH /api/v1/runs/{id}/state`、`POST /api/v1/runs/{id}/resume` 完成“暂停→注入→恢复”，
+`POST /api/v1/runs/{id}/stages/{stage}/retry?mode=` 重试失败 Stage。
 
 ```python
 from fastapi import FastAPI
 
 from crawlflow import App, SQLiteStateStore
 
-service = App(store=SQLiteStateStore(path="runs.db"), flows=[flow], workers=4)
+service = App(store=SQLiteStateStore(path="runs.db"), flows=[flow], workers=4, ui=True)
 app = FastAPI()
-app.include_router(service.router(prefix="/runs"))   # 控制面 /runs + 内置控制台 /ui（ui_prefix=None 关闭）
+app.include_router(service.api_router(prefix="/api/v1", ui=True))   # 标准 REST API + 控制台 /ui
 # 生产环境把 service.open() / service.close() 放进 lifespan。
 ```
 
@@ -201,8 +221,12 @@ app.include_router(service.router(prefix="/runs"))   # 控制面 /runs + 内置�
 
 | 目标 | 入口 |
 | --- | --- |
-| 第一次跑通 | [安装](getting-started/install.md) → [第一个流程](getting-started/quickstart.md) |
+| 第一次完成运行 | [安装](getting-started/install.md) → [第一个流程](getting-started/quickstart.md) |
 | 理解 Stage 计划与 Job 执行语义 | [Stage 契约](guides/stages.md) |
+| 管理活对象、跨进程句柄、租约与 App 生命周期 | [资源与生命周期](guides/resources.md) |
+| 定义生命周期钩子 | [生命周期钩子](guides/hooks.md) |
+| 调度准入、暂停、等待信号与 Policy 协调 | [并发与等待](guides/concurrency.md) |
+| 订阅事件、日志上下文与控制台观测 | [可观测性](guides/observability.md) |
 | 选择持久化后端 | [状态存储](guides/state-stores.md) |
 | 查看状态、暂停/注入/重试/信号 | [控制面与重试](guides/control-plane.md) |
 
@@ -211,6 +235,7 @@ app.include_router(service.router(prefix="/runs"))   # 控制面 /runs + 内置�
 | 目标 | 入口 |
 | --- | --- |
 | 进程模型、process 后端与安全边界 | [部署与安全](guides/deployment.md) |
+| 资源释放顺序与维护任务运行 | [资源与生命周期](guides/resources.md) |
 | SQLite、事件增长与并发约束 | [状态存储](guides/state-stores.md) |
 | 从旧版本迁移 | [迁移备查](guides/migration-notes.md) |
 

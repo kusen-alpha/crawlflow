@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any
 
-from helpers import link, wait_until
+from helpers import link, stage, wait_until
 
 from crawlflow import (
     App,
@@ -30,7 +30,6 @@ from crawlflow import (
     Stage,
     StageStatus,
     parallel,
-    stage,
 )
 
 MIN_INTERVAL = 0.05
@@ -132,7 +131,9 @@ def test_simulation_flow_end_to_end() -> None:
         events = store.events(run_id="acc")
         pivot = events[len(events) // 2].seq
         store_tail = store.events(run_id="acc", after_seq=pivot)
-        control_tail = app.control.events(run_id="acc", after_seq=pivot)
+        control_tail = app.control.events_page(
+            run_id="acc", after_seq=pivot, limit=1000
+        )["items"]
     finally:
         app.close()
 
@@ -195,19 +196,18 @@ def _accept06_process(ctx: Any) -> None:
 
 def test_060_capabilities_end_to_end(tmp_path: Any) -> None:
     cleanup_path = tmp_path / "cleanup.txt"
+    wait_stage = Stage(
+        name="wait",
+        jobs=(Job(_accept06_wait, name="gate"),),
+    )
+    process_stage = Stage(
+        name="process",
+        jobs=(Job(_accept06_process, name="iso"),),
+    )
+    wait_stage.next_stages = parallel(process_stage, executor="process", max_workers=1)
     flow = Flow(
         name="accept06",
-        entry=link(
-            Stage(
-                name="wait",
-                jobs=(Job(_accept06_wait, name="gate"),),
-            ),
-            Stage(
-                name="process",
-                jobs=(Job(_accept06_process, name="iso"),),
-                executor="process",
-            ),
-        ),
+        entry=wait_stage,
     )
     store = InMemoryStateStore()
     app = App(
@@ -239,13 +239,13 @@ def test_060_capabilities_end_to_end(tmp_path: Any) -> None:
         assert waiting.priority == 3
         assert waiting.waits[0].name == "approve"
 
-        signaled = app.control.signal(run_id="acc06", name="approve", payload="ok")
+        signaled = app.control.signal_receipt(run_id="acc06", name="approve", payload="ok")
         assert signaled["run_id"] == "acc06"
         assert wait_until(
             lambda: store.snapshot(run_id="acc06").status is RunStatus.SUCCEEDED,
             timeout=15,
         )
-        queried = app.control.runs(labels={"tenant": "tax", "kind": "invoice"})
+        queried = app.control.runs_page(labels={"tenant": "tax", "kind": "invoice"})["items"]
         detail = app.control.run(run_id="acc06")
     finally:
         app.close()

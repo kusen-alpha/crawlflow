@@ -202,10 +202,10 @@ WAL 与 `busy_timeout`。
 
 - `Stage` 只表达**有序 Job 计划**：`jobs` 是 `Job` / `JobGroup` 序列，可按声明顺序串行，也可通过
   `parallel(*jobs)` 分组并发；Job 集合构建期静态确定。
-- `Stage` 只保留 `name`、`jobs`、`next_stages`、`policies`、`hooks`、`executor`；**不再持有**
-  `timeout`、`retry`、`on_error`、`retry_unfinished`，也不持有并发上限。
-- `Job` 持有 `timeout`、`retry: RetryPolicy`、`on_error: OnError`（`abort` / `skip`）、`hooks`、
-  `executor`；`required` 已删除。
+- `Stage` 只保留 `name`、`jobs`、`next_stages`、`policies`、`hooks`；**不再持有**
+  `timeout`、`retry`、`on_error`、`retry_unfinished`，也不持有并发上限与执行后端。
+- `Job` 持有 `timeout`、`retry: RetryPolicy`、`on_error: OnError`（`abort` / `skip`）、`hooks`；
+  `required` 已删除。执行后端声明点见 D39。
 - **失败语义**：`on_error="abort"` 时组内已启动的 Job 跑完、未启动的不再启动，后续组不启动、Stage 失败、Run 失败；
   `on_error="skip"` 时失败 Job 摘要记录为 `failed`，后续 Job / Stage 继续，Stage 仍可成功。
 - **恢复**：只有一条机制——`StageSnapshot.partial_state` + 跳过已 `succeeded` 的 Job。暂停续跑、崩溃
@@ -316,13 +316,13 @@ Job = 阶段内任务的模型下，是否还需要独立层级。
 
 **0.7 保留的能力**：
 
-- **执行后端**：`Stage` / `Job` 支持 `thread` 与 `process` 两种后端（`executor` 接受 `Backend` 枚举或
-  同名字符串，构造期归一化）；`Job.executor=None` 继承 Stage；禁止嵌套 process（process Stage 内显式
-  process Job 在 Stage 构造期拒绝）。进程池为内置 spawn 池
-  （`process_workers` / `max_tasks_per_child` / `cancel_grace`），子进程 runtime 局部、父进程独占
-  持久化。process 定义必须可按模块路径导入还原。Stage process 在子进程执行整段 Stage，Job timeout 在
-  子进程内生效；thread Stage 的 process Job 由父进程硬超时。
-- **等待**：`ctx.wait(name, timeout)` 与 `control.signal(run_id, name, payload)` 持久化邮箱；
+- **执行后端**（最终声明方式见 D39）：`Flow(entry_executor=...)` 控制入口 Stage 的 thread/process 环境，
+  `parallel(*items, max_workers=N, executor=...)` 让组拥有自己的线程/进程池；`Stage` 与 `Job` 不携带
+  `executor`。禁止嵌套 process。进程池为内置 spawn 池（`process_workers` 服务入口 process Stage，
+  `max_tasks_per_child` / `cancel_grace` 也作用于组池），子进程 runtime 局部、父进程独占持久化。process
+  定义必须可按模块路径导入还原。入口 process Stage 在子进程执行整段 Stage，Job timeout 在子进程内生效；
+  process Job 组的 Job 由父进程硬超时。
+- **等待**：`ctx.wait(name, timeout)` 与 `control.signal_receipt(run_id, name, payload)` 持久化邮箱；
   `WAITING` 释放 worker 与准入槽位；信号可早到缓存，确认随 Job/Stage 成功提交，失败/中断后至少一次
   重投；超时抛 `WaitTimeoutError`，信号优先于超时。只提供原语，不内置业务登录/二维码/验证码实现。
 - **资源清理**：`ctx.acquire(..., dispose=)` 与 `ctx.on_cleanup(fn)`，按 Run/子进程作用域 LIFO 清理；
@@ -335,11 +335,11 @@ Job = 阶段内任务的模型下，是否还需要独立层级。
   指令增加 `due_at` / `priority`，`claim_command` 只领取到期且 Run 为 `running` 的 `pending` 指令；
   Job `backoff > 0` 在 App 驱动下持久化 `retry_at`/`retry_attempt` 并转 `queued` 非阻塞重试；直接
   `Engine.run` 保留阻塞语义。准入由 `max_active_runs` + `label_limits` 在存储层原子判定。
-- **控制面**：`ControlPlane.signal`、`runs(labels=)`、载荷增加 `labels`/`priority`/`waits`；FastAPI
-  增加信号路由、`label` 重复过滤与 `POST /runs` 新字段；内置 `/ui` 单文件控制台。控制面鉴权仍由部署层
-  承担。
-- **不在内核**：Flow 版本化/热部署多版本共存、通知 outbox/Webhook、Artifact 存储、跨 Run 资源租约
-  （宿主资源服务）、跨主机调度/远程 worker 与控制面鉴权。
+- **控制面**：`ControlPlane.signal_receipt`、`runs_page(labels=...)`、载荷增加 `labels`/`priority`/`waits`；
+  REST 接口提供信号路由、`label` 重复过滤与 `POST /api/v1/runs` 新字段；内置 `/ui` 单文件控制台。控制面鉴权仍由部署层
+  承担（可通过 `api_router(auth=...)` 注入依赖）。
+- **不在内核**：Flow 版本化/热部署多版本共存、通知 outbox/Webhook、Artifact 存储、跨主机分布式锁、
+  控制面鉴权。（同存储内的资源租约簿记由 D35 补充；业务资源池与分布式调度仍由宿主承担。）
 
 **0.7 精简删除项**（由 D32 取代，详见历史决策）：DAG 与 `entry` / `next_stages` / `next_limit`、子 Run
 与父子级联、`visible_stages`、gevent 自动检测、Stage 级 `timeout`/`retry`/`on_error`/`retry_unfinished`
@@ -353,8 +353,8 @@ Job = 阶段内任务的模型下，是否还需要独立层级。
   同时保持 runtime 局部、父进程单写入者的简单一致模型。
 - wait/signal 用持久化邮箱而不是等待线程或临时状态：worker 可释放、进程可重启、信号可早到，且“至少一次”
   与 Job 重试语义自然对齐。
-- 资源清理限定在“作用域释放”而非分布式租约：生命周期由 Engine 作用域统一管理，宿主资源服务继续负责
-  跨 Run 共享与配额；清理失败与原始错误隔离，避免收尾问题掩盖真实失败。
+- 资源清理以作用域统一管理生命周期（清理失败与原始错误隔离，避免收尾问题掩盖真实失败）；同存储内的持久
+  资源租约簿记由 D35 补充，跨主机分布式锁与业务资源池仍归宿主。
 - 调度与准入放在存储层原子迁移而非只在 App 内存计数：多 App 共享同一 SQLite 时仍保证 `max_active_runs`
   与标签限流；延迟指令与非阻塞退避复用同一 `queued`/指令路径，避免额外的定时器系统。
 - 精简掉无真实业务消费点的 DAG/子 Run/Stage 级重试后，定义层与执行层只剩 Stage 计划（串行后继 +
@@ -364,7 +364,7 @@ Job = 阶段内任务的模型下，是否还需要独立层级。
 
 - **破坏性升级**：SQLite schema 随 0.7 再次调整（删列），0.6 数据库不可原地升级；自定义 `StateStore`
   需同步新协议；指令去重只针对 `pending`。
-- **process 契约较重**：process Stage/Job 与钩子必须为可导入顶层定义；不支持嵌套进程与跨进程 runtime
+- **process 契约较重**：process 入口 Stage、process Job 组内的 Job 与钩子必须为可导入顶层定义；不支持嵌套进程与跨进程 runtime
   共享；超时/强杀时清理回调与未提交 partial 丢失；子进程会重复导入模块并承担 spawn 启动成本。
 - **至少一次 wait 语义**：未确认信号在失败/中断后可能再次交付，业务需幂等；等待会引入 `waiting`/`queued`
   中间状态，调用方需要处理更多状态转移与 `run_resumed.reason`。
@@ -373,32 +373,48 @@ Job = 阶段内任务的模型下，是否还需要独立层级。
 - **单机边界**：准入、延迟、进程池、协调器与 SQLite 事务只保证单机多进程；跨主机仍需外部调度与分布式锁。
 - **Flow 内并发表达受限**：没有条件跳转或环回；并行后继只能写成 `parallel(...)` 组，需要多流程编排时由
   宿主编排多个 Run 承担。
-- **不在内核的业务面**：Flow 多版本、outbox/通知、Artifact、跨 Run 资源租约、控制面鉴权继续由宿主/部署层
-  承担。
+- **不在内核的业务面**：Flow 多版本、outbox/通知、Artifact、跨主机分布式锁、控制面鉴权继续由宿主/部署层
+  承担；同存储内的资源租约簿记见 D35。
 
-### D31. 内置最小控制台 `/ui`
+### D31. 内置单文件控制台 `/ui`
 
 **背景**：项目理念要求 App 启动后有前端可观察业务执行进度、异常与成功状态并人工干预（如重试）；早期
 只有 JSON 控制面，观察与干预需要宿主自建前端。
 
-**决策**：
+**决策**（2026-12-16 修订：默认关闭、flow 识别、启动与实时节点图）：
 
-- 在 FastAPI 适配层内置单文件控制台 `GET /ui`，由 `App.router()` 默认挂载（`ui_prefix` 可改名，
-  `None` 关闭）；裸 `build_router` 用户通过 `build_ui_router(api_prefix=...)` 单独挂载。
-- 页面零构建、零外部资源，只用原生 JS/CSS 调用现有控制面 HTTP 接口；按自身路径推导 API 根，
-  不新增后端接口与状态。
-- 最小闭环：运行列表与状态过滤、自动刷新；运行详情含 Stage/Job 状态/错误/耗时、`state` 与最近 200 条
-  事件；干预含失败 Stage 重试（`unfinished` / `all`）、暂停/恢复/取消、等待中发送 signal。
-- 不做登录鉴权、SSE/WebSocket、运行启动表单、state 注入表单与复杂前端工程。
+- 在标准 REST 入口 `App.api_router` 上内置单文件控制台 `GET /ui`，**默认关闭**；需要时通过
+  `App(..., ui=True)` 或 `App.api_router(ui=True)` 显式开启。`api_router(ui=None)` 继承 App 构造参数，
+  显式 `ui=True/False` 覆盖；`ui_prefix` 可改路径，`ui_prefix=None` 也关闭；`ui` 非布尔值抛 `ValueError`。
+- 不引入服务生命周期：`App.open()` 不启动 HTTP 服务，仍由宿主 FastAPI 挂载路由与负责鉴权；开关只决定
+  是否注册 UI 路由。
+- 页面零构建、零外部资源，原生 JS/CSS + 内联 SVG 只调用 `/api/v1` 标准 REST 接口；按实际部署路径与
+  `ui_prefix` 推导 API 根。不引入 SSE/WebSocket，自动刷新用轮询且周期可选（1s / 2s / 5s / 暂停，默认 2s）。
+- 顶部页签「运行 / 流程 / 运行图」+ 左侧运行列表（状态与 Flow 筛选，显示 `run_id`、Flow、状态、标签、
+  更新时间与错误）：
+  - 运行详情：Stage/Job 状态与错误/耗时、`state` 与最近 200 条事件；折叠的“注入 state”表单（按 key 合并、
+    可选 `expected_version`）；失败 Stage 重试（`unfinished` / `all`）、暂停/恢复/取消、等待中发送 signal；
+  - 流程页：Flow 列表 → 复用拓扑图组件静态展示 Stage 计划（含 `parallel` 组与 `max_workers`）、Stage 的
+    Job 计划与最近运行；启动表单（Flow 必选、初始 `state`、折叠 `run_id`/`labels`/`priority`/`delay`）；
+  - 运行图：按 `GET /api/v1/flows/{flow}` 返回的计划绘制 Stage 级 `next_stages` 拓扑；支持全局切换
+    Stage / Job 视图（Job 级按 Stage 分组展示串行/并行关系）；节点实时状态、点击侧栏详情与允许的控制/只读
+    辅助；Flow 未注册（计划 404）时按快照 Stage 平铺退化并提示。
+- 不新增引擎语义：Stage 级控制仍只有失败重试（`unfinished` / `all`），不提供 Stage 级暂停/跳过/取消；
+  Run 级新增启动入口与 state 注入表单均走 `/api/v1` 接口。计划详情复用标准接口
+  `GET /api/v1/flows/{flow}`，不扩大公开 Python API（不新增 `Flow.to_dict`）。
+- 不做登录鉴权：控制台复用 `api_router` 的可选 `auth` 依赖，未传 `auth` 时由宿主网关/中间件保护；
+  默认关闭本身降低误暴露风险。
 
-**理由**：观察与基本干预是理念中的核心闭环，复用既有控制面即可低成本交付；单文件随包分发，不引入
-Node 构建链或第三方前端依赖，保持核心零依赖。
+**理由**：观察、识别与基本干预是理念中的核心闭环，复用既有控制面即可低成本交付；单文件随包分发，不引入
+Node 构建链或第三方前端依赖，保持核心零依赖；默认关闭避免无意暴露写操作接口；Stage 计划树规模小，
+原生 SVG 分层布局足够清晰，无需图布局库。
 
 **代价**：
 
-- 控制台与控制面同样无鉴权，部署必须置于网关之后或关闭页面；
-- 页面靠 2 秒轮询刷新，不适合高频大量运行列表；复杂交互仍由宿主自建前端；
-- `ui.html` 通过 Python 包数据随 wheel 分发，CSP 需允许内联样式与脚本。
+- 未配置 `auth` 时控制台与控制面同样无鉴权，开启时必须置于网关之后；
+- 页面靠轮询刷新，不适合高频大量运行或海量节点；复杂交互与实时推送仍由宿主自建前端承担；
+- `ui.html` 通过 Python 包数据随 wheel 分发，CSP 需允许内联样式与脚本；
+- 计划详情读取当前注册的 Flow 定义，历史运行对应的 Flow 未注册时只能退化展示。
 
 ### D32. 0.7 四层模型（精简重构；线性部分由 D33/D34 修订）
 
@@ -413,7 +429,8 @@ Node 构建链或第三方前端依赖，保持核心零依赖。
 - **Flow 严格线性**：删除 `entry`、`next_stages`、`next_limit`、DAG 拓扑计算（`dependencies` /
   `ancestors` / `descendants` / `unused` / `group_policies`）与环回；`_advance` 只取声明顺序中第一个
   `pending` Stage。`Flow.describe()` 只按声明顺序列出 Stage 与 Job。
-- **Stage 配置收敛**：只保留 `name`、`jobs`、`policies`、`concurrency`、`hooks`、`executor`。删除 Stage
+- **Stage 配置收敛**：只保留 `name`、`jobs`、`policies`、`hooks`（执行后端声明由 D39 收敛到 `Flow` /
+  `parallel`；`concurrency` 亦由 `parallel(max_workers)` 取代）。删除 Stage
   级 `timeout`、`retry`、`on_error`、`retry_unfinished`、`sub_run_policies`；删除 `StageStatus.SKIPPED`、
   `STAGE_SKIPPED` 与 `STAGE_RETRY_SCHEDULED`；`StageSnapshot` 删除 `attempts`/`retry_at`/`retry_attempt`。
   每次 Stage 进入只执行一次 Job 计划（单次 attempt per visit）。
@@ -463,7 +480,7 @@ Node 构建链或第三方前端依赖，保持核心零依赖。
   `next_stages` 展开整条链并校验（重复 Stage 名、环、多后继均抛 `FlowConfigError`）。
 - `Stage.next_stages` 默认空（叶子）。可写成类内方法 `def next_stages(self): return (Next,)`
   （构建期延迟求值，支持前向引用）、类属性或构造后的实例属性赋值；值为单个目标或序列，目标按
-  `as_stage` 规范化为 `Stage` 实例、`Stage` 子类或普通可调用对象包装的 `FunctionStage`。
+  `as_stage` 规范化为 `Stage` 实例或 `Stage` 子类（D37 进一步移除了普通可调用对象包装与 `@stage`）。
 - 仍是**严格线性链**：每个 Stage 至多一个后继，无分支、环回或跳过；D32 其余结论（四层模型、Stage/Job
   配置收敛、删除子 Run/旧 DAG/gevent 等）不变。
 - 引擎、快照与控制面仍基于解析后的有序 `Flow.stages`，行为不变。
@@ -502,6 +519,203 @@ Node 构建链或第三方前端依赖，保持核心零依赖。
 **代价**：D33 的方法形式失效（破坏性变更）；Stage 声明顺序影响可读性，前向引用需构建后赋值或在实例上
 组装；未写 `max_workers` 的组会同时启动全部条目，需要串行时必须显式写 `1`；并行后继允许同一 Run 同时
 运行多个 Stage，失败、等待与续跑语义需按“分支 + join”理解。
+
+### D35. 分层资源作用域、ResourceRef/Resolver 与持久资源租约
+
+**背景**：长驻服务需要管理 session、浏览器、文件句柄等不可序列化活对象：既要在续跑或另一进程重建，又要
+按实际生命周期释放，还要在同一存储上协调多个运行/进程对同一外部资源的独占使用。现有单一 Run 作用域与
+`ctx.acquire` 无法表达 Job 尝试级释放、跨 Run 共享与可落盘引用。
+
+**决策**：
+
+- **三级 `ResourceScope`**：`run`（默认，每 Run 一个，写入 `ctx.runtime`）、`task`（每个 Job 每次尝试独立
+  作用域，尝试结束 `finally` 强制 LIFO 清理）、`app`（App 持有，经 `Flow.build(app_scope=)` / Engine /
+  `FlowRegistry` 注入，跨 Run 共享，`App.close()` 在排空执行器后清理）。实现集中在
+  `crawlflow/resources.py`，替代引擎内部 `_RuntimeScope`；`ctx.acquire(..., scope=)` 与 `App.resources`
+  暴露作用域；作用域关闭后拒绝获取，构建期间关闭会释放刚创建的值。
+- **可序列化句柄**：`ResourceRef(kind, id, meta)` 冻结 dataclass，构造与 `from_dict` 校验非空字符串与
+  JSON 可序列化 meta，拒绝未知键。resolver 按 kind 注册到模块级注册表（每 kind 唯一，重复/未注册抛
+  `ResourceError`），可选 `verify(ref, value)` 身份校验与 `release(ref, value)`；`ctx.resolve` 按
+  `resource:<kind>:<id>` 在所选作用域缓存，校验失败先尽力释放并抛 `ResourceStaleError`，关闭作用域时释放
+  租约与资源，释放失败聚合为 `ResourceError`。
+- **持久化资源租约**：`StateStore` 新增 `claim_resource` / `renew_resource` / `release_resource` /
+  `resource_lease` / `resources`，内存与 SQLite（`resource_leases` 表，`BEGIN IMMEDIATE` + upsert 条件）
+  语义一致：未过期他主不可抢占、过期可接管、同 owner 保留 `acquired_at`、owner 匹配才释放/续租。
+  `ctx.resolve(..., lease=)` 解析成功后经 `LeaseKeeper` 申请租约并启动守护线程按约 `ttl / 3` 续租，
+  冲突时尽力释放已解析对象并抛 `ResourceLeaseError`；process 子进程禁用持久租约（`ResourceError`）。
+- **清理失败可见**：作用域清理失败继续其余项并追加 `cleanup_failed` 事件（Job 任务作用域附带
+  `job` 与当前 Stage 名）；清理失败不覆盖原始错误、不改变 Run 终态。
+
+**理由**：活对象不能进入快照，句柄 + resolver 让 `state` 保持可序列化并支持跨进程重建；作用域与实际生命周期
+一一对应（Run 保留、Job 尝试释放、App 共享），避免资源泄漏或过早销毁；租约建立在现有存储 CAS 上，零外部
+依赖即可在单机多进程内独占资源。
+
+**代价**：
+
+- resolver 与 process 回调必须可按模块路径导入；每 kind 只能一个 resolver，动态多 resolver 需自行分派。
+- 租约只保证同一 `StateStore` 内的簿记，不提供跨主机 fencing、强制回收或业务资源健康检查；过期接管后的
+  外部清理仍由宿主负责。
+- 进程子进程不能申请持久租约；超时/强杀时清理与租约释放不保证，需要短 TTL 或宿主清理。
+- 新增 3 个错误类型与 5 个存储协议方法，自定义 `StateStore` 与 `EventHooks` 需同步实现/转发。
+
+### D36. App 生命周期收口与单进程维护任务运行器
+
+**背景**：长驻服务需要在进程退出或重载时按确定顺序停止执行并释放资源，同时把租约扫描、缓存刷新等轻量维护
+任务纳入同一个可停止、可观测的生命周期，而不引入外部调度系统。
+
+**决策**：
+
+- **关闭顺序**：`App.close(timeout=5.0)` 先置停止事件并取消本进程仍活跃的 Run，再等待全部后台线程（调度、
+  worker、维护任务）退出；若超时仍有线程存活，抛 `RuntimeError` 且不释放任何资源（可重试）。线程全部退出后
+  才依次排空自建 `Executor`、关闭 `FlowRegistry`（含引擎 Run 作用域与 `LeaseKeeper`）与 App 作用域，并复位
+  打开状态；再次 `open()` 会重建自建 `Executor` 与 App 作用域并重启维护任务，外部传入的 `Executor` 由宿主管理。
+- **维护任务**：`App.add_maintenance(name, fn, *, interval, run_immediately=False)` 仅允许在未打开时注册
+  （已打开抛 `RuntimeError`；名称非空且唯一、可调用、`interval > 0` 且非 `bool`，否则 `ValueError`）。
+  `open()` 为每个任务启动独立守护线程 `crawlflow-maintenance-<name>`，串行调用 `fn(stop_event)` 且不重叠：
+  `run_immediately=True` 先执行一次，每次执行结束等待 `interval` 秒；异常只记日志不中断循环；`close()` 置停止
+  事件并等待线程退出。
+
+**理由**：先停线程/取消 Run 再排空执行器后才销毁 App 作用域，避免在途任务访问已关闭资源；关闭失败时拒绝
+释放资源并保留重试机会，比“强行清理留下悬挂线程”更可靠；维护任务复用 App 停止事件与线程管理，宿主无需
+额外部署调度器。
+
+**代价**：
+
+- 任务或 worker 卡住会使 `close()` 超时失败，需要宿主提供协作式 `stop_event` 检查或缩短阻塞时间。
+- 维护任务与 worker 同进程、无跨副本互斥；多副本或跨主机维护仍需宿主部署层承担。
+- 关闭后的 `App` 需要重新 `open()` 才能使用新作用域；外部传入的 `Executor` 不会由 `App` shutdown。
+
+### D37. 收敛 Stage 定义入口：移除 `@stage` 与可调用对象直传（修订 D33/D34）
+
+**背景**：Stage 同时存在 `Stage` 子类（类内 `@job` 方法）、`Stage(jobs=...)` 显式构造、`@stage` 单 Job
+简写，以及把普通函数/可调用对象直接作为 `Flow(entry=...)` 或 `next_stages` 目标自动包装为 `FunctionStage`
+等多种入口。它们表达能力重叠且语义不直观（函数看起来像函数，实际是 Stage 节点；外部构造的 Stage 实例
+还可事后赋值 `next_stages`），用户反馈“函数式语义不好理解，只保留类的方式更好”。
+
+**决策**：
+
+- 删除 `@stage` 装饰器与 `FunctionStage` 类，并从顶层导出移除 `stage`、`FunctionStage`；`function stage`
+  语义不再存在；
+- `Flow(entry=...)`、`Stage.next_stages` 与 `parallel(...)` 的 Stage 目标只接受 `Stage` 实例或 `Stage`
+  子类；普通函数、可调用对象或 `Job` 直接传入抛 `FlowConfigError`；
+- `as_stage` 保留，只做 `Stage` 实例 / `Stage` 子类（无参实例化）规范化；
+- 保留类内 `@job`、独立函数 `@job` 与 `Stage(jobs=...)`：`Stage` 子类是推荐写法，`Stage(jobs=...)` +
+  `@job` 用于按配置动态拼装、测试与复用单 Job；`parallel(...)` 继续同时服务 Job 组与 Stage 后继组；
+- 示例与文档主推类式 Stage；测试内部可用基于 `Stage`/`Job` 的辅助函数替代旧装饰器。
+
+**理由**：Stage 子类让 `name` / `jobs` / `next_stages` / 钩子与四层模型一一对应，阅读顺序自然；删掉重叠入口
+后校验与错误语义更单一（不再有“函数被推断为 Stage”与 `FunctionStage` 特例），也减少概念与文档分叉。
+
+**代价**：
+
+- 破坏性 API 变更：`from crawlflow import stage`、`FunctionStage`、`Flow(entry=fn)` 与 `next_stages` 中
+  的函数/可调用对象目标都需改写（见 [迁移备查](../guides/migration-notes.md)）；
+- 单 Job Stage 需写一个 `Stage` 子类或 `Stage(name=..., jobs=(job,))`，比 `@stage` 略多样板；
+- 需要小心 `Stage.next_stages` 的前向引用：同类式定义中目标 Stage 需先定义或先构造实例再赋值。
+
+### D38. `parallel` 组拥有同构执行池，`max_workers` 即池容量（修订 D30/D34，已由 D39 修订）
+
+> 实施状态：D39 已移除 `Stage.executor` / `Job.executor` 与“组内成员后端同构”校验，仅保留组拥有自己的线程池/进程池与 `max_workers` 即池容量。以下为 D38 当时决策记录。
+
+**背景**：`parallel(...)` 的 `max_workers` 此前只是组内并发上限：Job 组每次执行新建裸线程，process Job
+却仍受 `Executor.process_workers`（默认 1）限制，组 `max_workers` 与进程池容量错位；process Stage 内显式
+`Job(executor="thread")` 被接受但无效；组内混合后端无校验。期望模型是：Stage/Job 选择 thread 或 process
+作为隔离方式，`parallel` 的 `max_workers` 是该组线程池或进程池的容量。
+
+**决策**：
+
+- `parallel(*items, max_workers=None, executor=None)` 与 `Group` 新增 `executor`（`Backend` 或同名字符串，
+  构造期归一化）；`executor` 决定组池类型，`max_workers` 是池容量（`None` 时等于待运行条目数，`1` 退化为
+  声明顺序）。组内后端必须同构：成员有效后端混合、组 `executor` 与成员显式后端冲突、Stage 后继组内 Stage
+  `executor` 不一致，均在构造期 / `Flow` 构建期抛 `FlowConfigError`。
+- 组拥有自己的池并在组执行结束后销毁：Job 组在 `_run_group` 每次执行时创建 `ThreadPoolExecutor` 或
+  `ProcessPool`（`max_workers=1` 时 thread 组串行内联、process 组为容量 1 的进程池）；Stage 后继组池按 Run
+  缓存在 `_RunState.pools`，Run `_settle` 或 `Engine.close()` 时销毁。组 process 池沿用 `Executor` 的
+  `max_tasks_per_child` / `cancel_grace`，不再受 `Executor.process_workers` 限制；`Executor` 全局进程池只
+  服务独立 `Stage(executor="process")` 与串行 `Job(executor="process")`。
+- 收紧嵌套与覆盖规则：process Stage 内显式 process Job、process 组与显式 `Job(executor="thread")` 均在
+  构建期拒绝；process Stage 内的默认 Job 组在子进程内使用线程池。process 组内成员与钩子在 `Flow` 构建期做
+  pickle 校验。
+- thread Stage 内的 `Job(executor="process")` 与 `parallel(..., executor="process")` 组分别保留“单 Job 串行
+  进程执行”与“组内进程池并行”路径，二者语义统一为父进程侧按 Job `timeout` 硬超时、Job 级重试在父进程驱动。
+
+**理由**：把隔离方式（thread / process）与容量（池大小）放到同一声明点，组与池一一对应；并发账目不再
+跨层错位（组设 `max_workers=2` 就真的最多 2 个线程或 2 个子进程）；混合后端与无效后端组合在构建期暴露，
+而不是运行时静默串行或无效。
+
+**代价**：
+
+- 组内不能混用 thread 与 process Job；需要混用只能拆成多个组。
+- 每次 Job 组执行新建并销毁池（process 组有 spawn 启动开销）；需要高频短任务时由宿主控制组粒度。
+- 破坏性校验：此前合法的“process Stage 内显式 `Job(executor="thread")`”以及隐式混合后端的组现在会构建期失败；
+  组 process 任务不再受 `Executor.process_workers` 兜底，容量完全由组 `max_workers` 决定。
+
+### D39. 执行后端声明收敛到 `Flow.entry_executor` 与 `parallel.executor`（修订 D25/D30/D38）
+
+**背景**：D38 引入组 `executor` 后，`Stage.executor` 与 `Job.executor` 变成冗余声明点：Stage 后继组已经由
+`parallel(executor=...)` 指定池类型，Stage 自身再写 `executor` 容易与组冲突；Job 继承 Stage / 组的规则也增加
+“成员同构、混合后端”这一层校验，却与“默认一个 Flow 单进程单线程、需要隔离时才显式分组”的初衷偏离。
+
+**决策**：
+
+- **删除 `Stage.executor` 与 `Job.executor`**（构造函数、`@job`、配置字段与文档一并移除）。执行后端只在两处声明：
+  - `Flow(name=..., entry=..., entry_executor=None)`：只控制**入口 Stage** 的执行环境；`None` 默认 `thread`，
+    `"process"` 时入口 Stage 整次尝试沿用 `Executor.run_process`（全局进程池 `process_workers`）在 spawn 子进程
+    执行；**不继承**给入口 Stage 的后继。
+  - `parallel(*items, max_workers=None, executor=None)`：组拥有自己的线程池或进程池；`executor=None`（默认）
+    归一化为 `thread`，`max_workers` 即池容量（`None` 等于待运行条目数，`1` 退化为声明顺序）。组内成员不再
+    单独声明后端，因此也不存在成员同构/混合后端校验。
+- **未分组即默认线程**：入口 Stage、串行元组后继、串行 Job 均在当前/默认线程执行；需要线程池/进程隔离时用
+  `parallel(executor=...)` 分组，需要隔离整个入口 Stage 时用 `Flow(entry_executor="process")`。
+- **嵌套 process 校验移入 `Flow` 计划树**：`Flow` 构建期携带执行环境上下文遍历计划树；入口环境来自
+  `entry_executor`，入口后继默认回到 `thread`，`StageGroup` 把自身 `executor` 环境传给成员及其子树。
+  process 环境内出现 process Job 组或 process Stage 组均在构建期抛 `FlowConfigError`（spawn 子进程不能再
+  派生 daemon 子进程）；process 环境内的 thread/默认组在子进程内使用线程池。process 入口 Stage 与 process
+  Job 组的定义（函数/Job/钩子）做 pickle 可还原性校验。
+- **池归属不变**：Job 组每次 `_run_group` 建池并在组结束销毁（`max_workers=1` 时 thread 组串行内联、process
+  组建容量 1 进程池）；Stage 后继组池按 Run 缓存在 `_RunState.pools`，Run 收尾或 `Engine.close()` 销毁；组
+  process 池复用 `Executor` 的 `max_tasks_per_child` / `cancel_grace`。`Executor` 全局进程池只服务
+  `entry_executor="process"` 的入口 Stage。
+- **计划接口同步**：`GET /api/v1/flows/{flow}` 顶层新增 `entry_executor`；Stage 载荷不再有 `executor`；Job 步骤
+  不再有 `executor`；Job 组与 Stage 组载荷/计划节点保留组 `executor` 与 `max_workers`。
+
+**理由**：同一组/同一环境只保留一个事实来源，消除“Stage/组/Job 三处都写 executor 且可能互相冲突”的冗余；
+默认路径保持单进程单线程，隔离通过显式分组或入口环境声明，心智模型与池容量账目一致。
+
+**代价**：
+
+- 破坏性 API 变更：`Stage(executor=...)`、`Job(executor=...)`、`@job(executor=...)` 移除；原先“整段 Stage 进程
+  隔离”改用 `Flow(entry_executor="process")` 或把 Stage 放进 `next_stages = parallel(..., executor="process")`；
+  原先“单 Job 进程隔离”改为把该 Job 放进 `parallel(Job(...), executor="process")` 组。
+- 入口 process Stage 不继承给后继：需要连续多段进程隔离时，需用 process Stage 组表达后继分支，或拆成多个 Run。
+- process 入口 Stage 依赖全局入口进程池；并行多入口 Run 的进程数由 `Executor.process_workers` 限制。
+
+### D40. Flow 计划树收口为 `FlowPlan`（`crawlflow/plan.py`）
+
+**背景**：计划树此前由 `flow.py` 编译、校验和描述，但 `engine._ready_stages` 与
+`control/rest._flow_plan_payload` 分别读取 `Flow._plan` 并各自遍历/解释节点；计划节点形状一调整，
+Flow、Engine、FastAPI 适配器要同步修改，`_plan` 实际上成了跨模块接口。就绪判定是纯计算，却只能通过
+运行引擎与线程调度间接覆盖。
+
+**决策**：
+
+- 新增 `FlowPlan`（`crawlflow/plan.py`）持有编译后的计划树、Stage 顺序与索引、节点索引、归一化后的
+  `entry_executor`；构造时完成计划编译、Stage 定义复核、执行环境（嵌套 process / pickle）校验并冻结
+  Stage。`Flow` 仍是唯一对外定义入口，保留原接口并新增只读属性 `plan`。
+- `FlowPlan` 接口：`entry_executor`、`stages`、`stage(name)`、`index_of(name)`、`describe()`、
+  `ready(snapshot, running)`、`payload()`；组包含的 Stage 名遍历由 `plan.group_stage_names` 提供。
+- `Engine` 就绪判定改为 `flow.plan.ready(snapshot, run_state.running)`，不再读取 `_plan`；
+  `control/rest.py` 直接返回 `flow.plan.payload()`，删除计划节点/载荷遍历代码；`_ChildFlow` 仍只服务
+  prepared Stage 执行路径，保持最小视图。
+
+**理由**：计划语义集中在单一模块；Engine 与控制面适配器不再依赖计划树内部结构，计划节点形状调整只影响
+`plan.py`；就绪判定通过小接口成为可直接测试的纯接口。
+
+**代价**：
+
+- 内部模块与导入调整；计划节点类型从 `crawlflow.flow` 移至 `crawlflow.plan`（未在顶层导出）。
+- `Flow` 构造期策略/钩子校验先于计划编译与校验，多个错误同时存在时的报错顺序可能与旧实现不同，但校验
+  集合与错误类型不变。
 
 ## 已被取代的历史决策
 

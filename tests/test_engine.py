@@ -5,7 +5,7 @@ import time
 from typing import Any
 
 import pytest
-from helpers import chain
+from helpers import chain, stage
 
 from crawlflow import (
     Context,
@@ -19,7 +19,6 @@ from crawlflow import (
     RunStatus,
     Stage,
     StageStatus,
-    stage,
 )
 
 

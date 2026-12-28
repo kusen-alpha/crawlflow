@@ -9,10 +9,11 @@ flowchart TB
         H[Web 框架]
     end
     subgraph Facade[App]
-        AP["start / resume / router"]
+        AP["start / resume / api_router"]
         RG[FlowRegistry]
         PL["worker 线程（run_worker）"]
         SCH["调度/回收线程（准入·延迟·超时·回收）"]
+        MT["维护任务线程（add_maintenance）"]
         HK[EventHooks 包装]
         CP[ControlPlane]
         EX[Executor 线程池 + 进程池 + Coordinator]
@@ -22,7 +23,7 @@ flowchart TB
         TK["Stage 任务（_execute_stage）"]
         JP["Job 计划（串行 / parallel 组）"]
         RT["Job 重试·超时·on_error"]
-        RU["runtime 作用域（acquire + dispose/on_cleanup）"]
+        RU["资源作用域（run/task/app · acquire/resolve/清理）"]
         WT["wait / signal 挂起与邮箱"]
         LC["Hooks：Flow / Stage / Job"]
         EM["ctx.emit 自定义事件 / log_context"]
@@ -45,6 +46,7 @@ flowchart TB
     PL -->|engine.resume| AD
     SCH -->|try_admit / expire_wait / 回收| S
     SCH --> Q
+    AP --> MT
     RG --> EX
     AD -->|submit| EX
     AD --> TK
@@ -56,7 +58,7 @@ flowchart TB
     TK -->|快照·事件| HK
     AD -->|Flow 钩子| LC
     TK -->|Stage / Job 钩子| LC
-    TK -->|process Stage/Job| PP
+    TK -->|process 入口/组| PP
     PP --> CH
     HK --> S
     Q --> S
@@ -67,17 +69,19 @@ flowchart TB
 | 模块 | 职责 |
 | --- | --- |
 | `crawlflow/app.py` | `App` 装配：注册表、worker、调度/回收、控制面、可选 UI |
-| `crawlflow/flow.py` | `Flow` 定义与 Stage 计划编译（元组串行 / `parallel` 组并行）、构造期静态校验、`describe()`、`build()` |
-| `crawlflow/stage.py` | `Stage` / `FunctionStage` / `Job` / `Group`（`JobGroup` / `StageGroup`）/ `RetryPolicy` / `OnError` / `Backend` / `Hooks` 与装饰器、类内绑定、定义期校验 |
+| `crawlflow/flow.py` | `Flow` 对外定义：入口、策略、钩子、`entry_executor` 与 `build()`；计划委托 `FlowPlan` |
+| `crawlflow/plan.py` | `FlowPlan`：Stage 计划树编译、构造期静态校验、Stage 索引、`describe()`、就绪 Stage 计算与控制面计划载荷 |
+| `crawlflow/stage.py` | `Stage` / `Job` / `Group`（`JobGroup` / `StageGroup`）/ `RetryPolicy` / `OnError` / `Backend` / `Hooks` 与装饰器、类内绑定、定义期校验 |
 | `crawlflow/engine.py` | 驱动运行、Stage 计划调度、Job 计划、重试/失败、wait/signal、运行租约与作用域 |
-| `crawlflow/context.py` | 双区 `Context` 与 `RunServices` 协议 |
+| `crawlflow/context.py` | 双区 `Context` 与 `RunServices` 协议（含 `acquire_scoped` / `resolve`） |
+| `crawlflow/resources.py` | `ResourceScope`、`ResourceRef`、resolver 注册表（`register_resolver` / `verify` / `release`）与 `LeaseKeeper` |
 | `crawlflow/executor.py` | 固定线程池、进程池入口、运行停止通知 |
 | `crawlflow/process_backend.py` | spawn 进程池、IPC 协议、子进程侧 Engine 执行（`_ChildFlow` 最小 Flow 视图） |
 | `crawlflow/coordinator.py` | 进程内 `Policy` / `Coordinator` 限速、并发与互斥 |
 | `crawlflow/state.py` | 状态模型、事件/指令/快照记录、`StateStore` 协议与序列化辅助 |
 | `crawlflow/stores/` | `InMemoryStateStore` 与 `SQLiteStateStore`（WAL） |
 | `crawlflow/control/core.py` | 框架无关的 `ControlPlane` 与 `ControlError` / `NotFoundError` / `ConflictError` |
-| `crawlflow/control/fastapi.py`、`ui.py` | FastAPI 薄适配与 `/ui` 单文件控制台 |
+| `crawlflow/control/rest.py`、`ui.py` | 标准 REST API、可选 `/ui` 单文件控制台（默认关闭）与宿主错误处理 |
 | `crawlflow/hooks.py` | `EventHooks` 事件观察包装器 |
 | `crawlflow/registry.py` | 多 Flow 注册与引擎缓存（`defer_retries`） |
 | `crawlflow/worker.py` | 指令认领、续约、完成与 `run_worker` 循环 |
@@ -85,8 +89,9 @@ flowchart TB
 | `crawlflow/errors.py` | 异常层次（控制面错误定义在 `control/core.py`） |
 
 - **App** 统一装配：一个 `EventHooks` 包装器、一个 `FlowRegistry`、一个 `ControlPlane`、固定大小的
-  `Executor`（线程池 + process 池）、若干 worker 线程与一个调度/回收线程。`start`/`resume`/`retry` 只
-  创建记录并写指令，`router` 暴露控制面与启动入口。调度线程周期性回收无主 `running`（跳过有 pending
+  `Executor`（线程池 + process 池）、一个 App 级 `ResourceScope`、若干 worker 线程、一个调度/回收线程与
+  `add_maintenance` 注册的维护任务线程。`start`/`resume`/`retry` 只
+  创建记录并写指令，`api_router` 暴露标准 REST 入口与启动入口。调度线程周期性回收无主 `running`（跳过有 pending
   指令者）、按优先级/FIFO 把到期 `queued` 提升为 `running`、过期 `waiting` 等待（无信号时唤醒超时）。
 - **Engine** 推进 Run：驱动前先 `claim_run` 取得运行租约并启动心跳续约，停止时释放；`_advance` 按
   编译后的 Stage 计划计算就绪 Stage 并提交执行器（并行组按组自身的 `max_workers` 限额），Stage 任务
@@ -102,7 +107,8 @@ flowchart TB
 - **StateStore** 是唯一事实源：快照（含 `labels`/`priority`/`waits`）、Stage/Job 记录、事件时间线、
   指令队列（`due_at`/`priority`）、运行租约与信号邮箱。
 - **ControlPlane** 只读写存储，从不调用 Engine；`signal` 写入邮箱并在命中 `waiting` 时按准入唤醒。
-  FastAPI 适配器另在 `/ui` 提供单文件最小控制台，页面只调用控制面 HTTP 接口。
+  FastAPI 适配器通过 `App.api_router` 暴露版本化标准 REST API 与默认关闭的单文件控制台 `/ui`（显式
+  `ui=True` 开启），页面只调用 `/api/v1` 并在浏览器内用原生 SVG 绘制 Stage/Job 节点图。
 - **worker** 认领指令（只领取到期且 Run 为 `running` 的 `pending` 指令）→ `engine.resume` → 续约 →
   写回结果。
 - **log_context** 用 `ContextVar` 把 `run_id/stage/job/attempt` 传播到线程池、Job 线程、async 任务与
@@ -157,10 +163,12 @@ sequenceDiagram
 
 ## Stage 计划调度与 Job 计划
 
-- `next_stages` 在 `Flow` 构造期被编译成计划树：元组后继按声明顺序串行，`parallel(...)` 组并发（上限
-  由组自身的 `max_workers` 决定，`None` 表示同时启动全部成员）；组内分支各自展开自己的后继，整组完成后
-  才进入该组的后续计划。
-- `_advance` 在锁内读取快照：存在 `failed` Stage 且无在途任务时收尾为 `failed`；否则沿计划计算就绪
+- `next_stages` 在 `Flow` 构造期由 `FlowPlan` 编译成计划树并完成校验：元组后继按声明顺序串行，`parallel(...)` 组并发（在组自己的
+  线程池或进程池中执行，池类型由组 `executor` 决定（默认 `thread`），池容量由组的 `max_workers` 决定，`None`
+  表示同时启动全部成员）；组内分支各自展开自己的后继，整组完成后才进入该组的后续计划。`Flow` 的
+  `entry_executor` 只决定入口 Stage 的执行环境，不继承给其后继。process 环境内禁止嵌套 process 组，构建期抛
+  `FlowConfigError`。计划树通过 `flow.plan` 暴露只读接口，Engine 就绪判定与控制面计划载荷都走 `FlowPlan`。
+- `_advance` 在锁内读取快照：存在 `failed` Stage 且无在途任务时收尾为 `failed`；否则调用 `FlowPlan.ready` 沿计划计算就绪
   Stage——前驱已 `succeeded` 或属于已完成串行前缀、自身为 `pending` 且未在途；并行组按
   组自身的 `max_workers`（`None` 不限）扣除在飞分支后给出名额。若就绪 Stage 有未过期 `WaitRecord`，Run 转
   `waiting`（`run_waiting`）并退出驱动，不占 worker；没有就绪/在途任务时 `_finalize`：有 `failed` 判
@@ -180,8 +188,9 @@ Job 计划：
 - Stage 开始时以快照 `state` 叠加 `partial_state`（若存在）为工作副本；同一 `parallel` 组内每个 Job 再从
   工作副本深拷贝出发，成功后按“变化的键”合并，合并与写键归属检查在 Stage 锁内完成。
 - 组内并发数 = `min(max_workers, 待运行 Job 数)`（`max_workers=None` 时即待运行 Job 数）；`max_workers=1`
-  时串行，`parallel` 组使用 Stage 私有线程，不占执行器 worker。只有状态不是 `succeeded` 的 Job 会被调度
-  （恢复/重试跳过已成功 Job）。
+  时串行。`parallel(...)` 组拥有自己的池：thread 组在每次组执行时创建容量为 `max_workers` 的线程池，process
+  组创建同容量的 `ProcessPool`，组结束后销毁（process 组不受 `Executor.process_workers` 限制）。只有状态不是
+  `succeeded` 的 Job 会被调度（恢复/重试跳过已成功 Job）。
 - Job 失败按 `RetryPolicy` 重试：`attempts` 累计调用次数，`JobSnapshot.retry_at`/`retry_attempt` 记录
   非阻塞延迟重试进度；重试耗尽后按 `on_error` 处理：
   - `abort`（默认）：当前并行组内已启动的 Job 跑完、未启动的不再启动，后续 Job 组不再启动，Stage 失败并保留
@@ -227,11 +236,11 @@ Job 计划：
 
 ## process 执行后端
 
-- `Stage(executor="process")` 与 thread Stage 内的 `Job(executor="process")` 两种路径共用
+- `Flow(entry_executor="process")` 的入口 Stage 与 `parallel(..., executor="process")` 组共用
   `process_backend.py` 的请求/结果协议。父 Engine 在提交 process Stage 前完成 Stage 进入提交（visits、
   status、Job 摘要初始化）与协调许可申请；stage/job 事件由子进程执行后随结果回传并由父进程重放到事件
-  时间线。对 process Stage 以 `run_process(timeout=None)` 运行整个 Stage，Job 的 `timeout` 在子进程内
-  生效；对 thread Stage 内的 process Job，父进程以 Job `timeout` 硬超时并丢弃失控 worker。
+  时间线。入口 process Stage 以 `run_process(timeout=None)` 运行整个 Stage，Job 的 `timeout` 在子进程内
+  生效；process Job 组的 Job 在组进程池执行，父进程以 Job `timeout` 硬超时并丢弃失控 worker。
 - 子进程通过 `_execute_request` 用简化 `_ChildFlow`（只提供 `name` / `stages` / `policies` / `hooks` /
   `stage()`）复用同一 Engine 执行一次已准备的 Stage attempt 或一次 Job 调用，返回 `ProcessResult`
   （state、Stage/Job 快照、事件、等待、信号确认、错误类型）。
@@ -244,8 +253,15 @@ Job 计划：
   Job 失败/重试或暂停语义处理。
 - `ProcessPool` 固定 spawn 上下文，每 worker 独立 Pipe + `multiprocessing.Event`，单任务串行；
   `max_tasks_per_child` 达到后丢弃 worker，下次任务补位；`shutdown(wait=True)` 发送停止哨兵并回收进程。
-- 构建期 `Flow` 校验 `executor` 取值、禁止 process Stage 内显式 process Job（无嵌套 process），并对
-  process Stage/Job/钩子执行 pickle 校验（lambda、闭包、局部定义在构建期失败）。
+- 构建期 `Flow` 沿计划树按执行环境校验：`entry_executor` 与组 `executor` 取值合法（默认 `thread`）；
+  process 环境（入口 process 或外层 process 组）内禁止 process Job 组与 process Stage 组（无嵌套进程）；
+  `Stage` / `Job` 自身没有 `executor` 配置。对 process 入口 Stage 及其 Job/钩子、process Job 组内 Job 及
+  钩子执行 pickle 校验（lambda、闭包、局部定义在构建期失败）。
+- 组池：`parallel(..., executor=..., max_workers=N)` 的组拥有自己的线程池或进程池，池容量由组
+  `max_workers` 决定（`None` 时取待运行条目数）。Job 组池在每次 `_run_group` 执行时创建并在组结束/异常/暂停后
+  销毁；Stage 后继组池按 Run 缓存在 `_RunState.pools`，随 Run 收尾（`_settle`）或 `Engine.close()` 销毁。
+  process 组池复用 `Executor` 的 `max_tasks_per_child` / `cancel_grace` 配置；Stage 后继 process 组由组池
+  的等待线程派发 Stage attempt，不再占用执行器全局进程池。
 
 ## wait / signal 与运行作用域清理
 
@@ -254,13 +270,30 @@ Job 计划：
   Engine 把 Stage 回 `pending`（保留 Job 摘要与 `partial_state`）并写入 `WaitRecord`，无就绪/在途任务时
   提交 `run_waiting` 并退出驱动。
 - 占用/确认随 Job 或 Stage 成功提交；失败/中断释放占用，信号留在邮箱可再次交付（至少一次）。
-  `ControlPlane.signal` 落盘信号并追加 `signal_received`，命中 `waiting` 同名等待时调用 `_wake_waiting`：
+  `ControlPlane.signal_receipt` 落盘信号并追加 `signal_received`，命中 `waiting` 同名等待时调用 `_wake_waiting`：
   CAS 把状态改成 `running`（无 admit）或 `queued`（走 App 准入），清等待、发带 `reason` 的 `run_resumed`、
   入队 `START`。超时由 App 调度线程调用 `expire_wait`（`clear_waits=False` 保留过期记录），Stage 重跑时
   `_wait_for_signal` 见过期记录抛 `WaitTimeoutError`。
-- `_RuntimeScope` 持有 runtime 值与 `(key, callback)` 清理列表；Engine 按 `run_id` 维护作用域，thread
-  后端跨 `pause`/`waiting` 保留，Run 终态/取消、`close_run_scope` 与 `engine.close()` 时 LIFO 关闭；
-  process 子进程在 `_execute_request` 结束时先清理再返回。清理失败只发 `cleanup_failed` 并记日志。
+- `ResourceScope` 持有 `values` 与 `(key, callback)` 清理列表，按 `run` / `task` / `app` 三级使用：
+  Engine 按 `run_id` 维护 Run 作用域（thread 后端跨 `pause`/`waiting` 保留，Run 终态/取消、
+  `close_run_scope` 与 `engine.close()` 时 LIFO 关闭）；每次 Job 尝试创建独立 `task` 作用域并在 `finally`
+  中关闭（清理失败事件携带 `job`）；App 持有 `app` 作用域并传入 `FlowRegistry` / Engine，`App.close()`
+  在排空执行器后关闭。process 子进程在 `_execute_request` 结束（或异常）时先清理其局部作用域再返回。
+  清理失败只发 `cleanup_failed` 并记日志。
+
+## 资源作用域与租约设计
+
+- **分层归属**：定义层四层不变，资源生命周期按“Run / Job 尝试 / App”三级绑定，分别由 `ResourceScope`
+  管理（实现见 `crawlflow/resources.py`）；作用域关闭后拒绝新获取，LIFO 清理且单次执行，清理失败不影响原始错误。
+- **句柄与重建**：`state` 只存 `ResourceRef.to_dict()`（kind / id / meta），`ctx.resolve` 按
+  `resource:<kind>:<id>` 在所选作用域缓存，首次解析调用 resolver 的 `resolve` 与可选 `verify`，身份不符
+  时释放并抛 `ResourceStaleError`；关闭作用域时调用可选 `release`。
+- **持久租约**：`ctx.resolve(..., lease=...)` 在解析后申请独占资源租约，`LeaseKeeper` 后台续租并记录丢失；
+  租约表（`resource_leases`）以 `(kind, id)` 为主键、`expires_at` 判定过期，过期可被他主接管；租约只提供
+  单机存储内簿记，不做外部资源生命周期管理或跨主机 fencing。详见 [资源与生命周期](../guides/resources.md)。
+- **生命周期收口**：`App.close(timeout)` 固定顺序为停止/取消 → 等待线程（超时拒绝释放）→ 排空执行器 →
+  关闭注册表（含引擎 Run 作用域与租约线程）→ 关闭 App 作用域；`add_maintenance` 提供单进程周期维护线程，
+  异常隔离且随 `App` 启停。
 
 ## 可观测性与日志上下文
 
@@ -318,12 +351,13 @@ sequenceDiagram
 | 指令去重 | 按 `(run_id, stage, kind)` 只留一条 `pending` 指令；`claimed` 不阻止延迟重试入队 |
 | 指令租约 + 续约 | 崩溃 worker 到期释放；执行中 worker 心跳保活；完成时校验归属 |
 | 信号邮箱 | `run_signals` 持久化 FIFO，ack 仅把 `pending` 置为 `acked`；确认随 Job/Stage 成功提交 |
+| 资源租约 + 续租 | `resource_leases` 按 `(kind, id)` 记录 owner 与 `expires_at`；未过期独占、过期可接管；`LeaseKeeper` 心跳续租 |
 | 存储内锁 | 内存后端 RLock；SQLite 每操作独立连接 + `BEGIN IMMEDIATE` |
 | 事件 seq | 存储分配，单调递增 |
 
 ## 物理存储
 
-SQLite 后端六张表（WAL，`busy_timeout` 默认 5s；打开时新建表，**没有旧库迁移路径**）：
+SQLite 后端七张表（WAL，`busy_timeout` 默认 5s；打开时新建表，**没有旧库迁移路径**）：
 
 | 表 | 内容 | 关键字段 / 索引 |
 | --- | --- | --- |
@@ -333,6 +367,7 @@ SQLite 后端六张表（WAL，`busy_timeout` 默认 5s；打开时新建表，*
 | `commands` | 指令队列 | 主键 `id`，`kind`，`due_at`，`priority`；索引 `idx_commands_status`（`status, created_at, id`） |
 | `run_leases` | 运行租约 | 主键 `run_id`，`owner`，`expires_at` |
 | `run_signals` | 信号邮箱 | 主键 `id`，`(run_id, name, status, created_at)` 索引 `idx_signals_run`，`payload` 经 codec 序列化 |
+| `resource_leases` | 持久化资源租约 | 主键 `(kind, id)`，`owner`，`acquired_at`，`expires_at`；索引 `idx_resource_leases_expires`（`expires_at`） |
 
 `save_snapshot` 增量写：`state` blob 未变则不重写该列，Stage 行只 upsert 有变化者。0.7 表结构没有
 `parent_run_id`，也没有 `run_stages.attempts` / `retry_at` / `retry_attempt`。

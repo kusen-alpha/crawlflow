@@ -92,6 +92,9 @@ stateDiagram-v2
 - 控制面 `retry` **只允许 `failed` Stage**，**只重置该 Stage 自身**（没有下游/后代追踪）；未启动的
   Stage 本来就是 `pending`，恢复后按计划继续。默认 `mode="unfinished"` 保留已成功 Job 与
   `partial_state`；`mode="all"` 清空 Job 摘要与 `partial_state` 整段重跑。
+- `retry(..., job=<name>)` 严格只重试一个失败 Job：目标 Job 回到 `pending`，其它失败 Job 保持 `failed`，
+  `partial_state` 保留；恢复时已成功与仍失败的 Job 都不执行。目标 Job 成功后若仍有 `on_error="abort"` 的
+  失败 Job，Stage 判为 `failed`；若剩余失败 Job 都是 `on_error="skip"`，Stage 可成功。
 
 ## Job 状态
 
@@ -157,7 +160,7 @@ stateDiagram-v2
 | `run_waiting` | `None` | `{}` |
 | `signal_received` | `None` | `{"name": str, "signal_id": str}` |
 | `wait_timeout` | `None` | `{"name": str}` |
-| `cleanup_failed` | `None` | `{"key": str \| None, "error": str}` |
+| `cleanup_failed` | `None`（Run/子进程作用域清理）或触发清理的 Stage 名（Job 任务作用域） | `{"key": str \| None, "error": str}`；Job 任务作用域清理另含 `"job": str` |
 | `custom` | 当前 Stage | `{"name": str, "payload": dict}`（来自 `ctx.emit`） |
 | `run_succeeded` | `None` | `{}` |
 | `run_failed` | 失败 Stage 或 `None`（Flow 钩子失败） | `{"error": str}` |
@@ -182,8 +185,8 @@ stateDiagram-v2
 
 ## 生命周期钩子时点
 
-生命周期钩子**不新增事件**，状态图与事件目录不变。`on_start` / `on_end` 是执行环节，
-`on_error` 只在最终失败/中断时触发一次：
+完整语义、多监听器与异常传播规则见 [生命周期钩子](../guides/hooks.md)。生命周期钩子**不新增事件**，
+状态图与事件目录不变。`on_start` / `on_end` 是执行环节，`on_error` 只在最终失败/中断时触发一次：
 
 | 层 | 钩子 | 相对事件与提交 |
 | --- | --- | --- |
@@ -263,8 +266,9 @@ stateDiagram-v2
    按准入结果转 `running` 或 `queued` 并入队 `START`；恢复后 Stage 重跑调用 `ctx.wait` 获取信号或抛
    `WaitTimeoutError`。信号可早到缓存，未确认占用至少一次重投。
 4. thread 后端 Run 作用域跨 `pause` / `waiting` 保留（不重建、不释放 `ctx.acquire` 资源与清理回调）；
-   `cancelled` / `failed` / `succeeded` 与 `engine.close()` 时 LIFO 清理；进程崩溃重组引擎时 thread 资源
-   才按需重新 `acquire`，process 子进程在新 attempt 重建局部 runtime。
+   `cancelled` / `failed` / `succeeded` 与 `engine.close()` 时 LIFO 清理；Job 每次尝试的 `task` 作用域在尝试结束时
+   强制清理；`app` 作用域由 `App.close()` 在排空执行器后清理。进程崩溃重组引擎时 thread 资源才按需重新
+   `acquire`，process 子进程在新 attempt 重建局部 runtime。详见 [资源与生命周期](../guides/resources.md)。
 5. 要让失败的运行继续：`ControlPlane.retry(stage=...)` 只把该失败 Stage 重置为 `pending`、运行置
    `queued`（注入 `admit` 时）或 `running`、入队带 `stage` 的 `start`；worker 消费后 `engine.resume`
    从该 Stage 继续，已成功的前序 Stage 不重跑，未启动的 Stage 仍为 `pending`（恢复后按计划继续）。

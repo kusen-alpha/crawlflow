@@ -111,9 +111,9 @@ def test_labels_query_and_delay() -> None:
         current = store.snapshot(run_id="r1")
         assert current is not None and current.status.value == "succeeded"
         assert current.state["t"] >= before + 0.12
-        runs = app.control.runs(labels={"tenant": "a"})
+        runs = app.control.runs_page(labels={"tenant": "a"})["items"]
         assert [r["run_id"] for r in runs] == ["r1"]
-        assert app.control.runs(labels={"tenant": "b"}) == []
+        assert app.control.runs_page(labels={"tenant": "b"})["items"] == []
     finally:
         app.close()
 

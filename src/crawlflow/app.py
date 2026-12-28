@@ -8,11 +8,14 @@ and resume all go through the same object.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import logging
+import re
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .control.core import ConflictError, ControlError, ControlPlane
@@ -22,6 +25,7 @@ from .flow import Flow
 from .hooks import EventHooks, RunEventListener
 from .log_context import install_log_context_filter
 from .registry import FlowRegistry
+from .resources import ResourceScope
 from .state import (
     Command,
     CommandKind,
@@ -34,6 +38,16 @@ from .state import (
 from .worker import run_worker
 
 logger = logging.getLogger("crawlflow.app")
+
+_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+@dataclass(frozen=True)
+class _MaintenanceTask:
+    name: str
+    interval: float
+    fn: Callable[[threading.Event], Any]
+    run_immediately: bool
 
 
 class App:
@@ -53,9 +67,12 @@ class App:
         max_active_runs: int | None = None,
         label_limits: Mapping[str, int] | None = None,
         log_context: bool = False,
+        ui: bool = False,
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be >= 1")
+        if not isinstance(ui, bool):
+            raise ValueError("ui must be a boolean")
         if poll_interval <= 0:
             raise ValueError("poll_interval must be > 0")
         if run_lease is not None and run_lease <= 0:
@@ -78,13 +95,16 @@ class App:
         for listener in on_event:
             hooks.add(listener)
         self._store = hooks
+        self._app_scope = ResourceScope()
         self._executor = executor if executor is not None else Executor()
         self._owns_executor = executor is None
+        self._executor_closed = False
         self._registry = FlowRegistry(
             store=hooks,
             executor=self._executor,
             run_lease=run_lease,
             defer_retries=True,
+            app_scope=self._app_scope,
         )
         for flow in flows:
             self._registry.add(flow)
@@ -95,9 +115,11 @@ class App:
         )
         self._workers = workers
         self._poll_interval = poll_interval
+        self._ui = ui
         self._recover_interval = max(poll_interval, 0.5)
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._maintenance: dict[str, _MaintenanceTask] = {}
         self._lock = threading.Lock()
         self._active: set[str] = set()
         self._active_lock = threading.Lock()
@@ -110,6 +132,10 @@ class App:
         return self._store
 
     @property
+    def is_open(self) -> bool:
+        return self._opened
+
+    @property
     def control(self) -> ControlPlane:
         return self._control
 
@@ -120,12 +146,61 @@ class App:
     def flows(self) -> list[str]:
         return self._registry.flows()
 
+    @property
+    def resources(self) -> ResourceScope:
+        return self._app_scope
+
+    def add_maintenance(
+        self,
+        name: str,
+        fn: Callable[[threading.Event], Any],
+        *,
+        interval: float,
+        run_immediately: bool = False,
+    ) -> None:
+        """Register an in-process periodic task owned by this App.
+
+        The task runs single-threaded with no overlap, waits ``interval``
+        seconds after each completion (or runs first with
+        ``run_immediately=True``), is isolated from exceptions, and receives
+        the App stop event for cooperative shutdown.
+        """
+        with self._lock:
+            if self._opened:
+                raise RuntimeError("cannot add maintenance tasks while App is open")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("maintenance task name must be a non-empty string")
+            if name in self._maintenance:
+                raise ValueError(f"maintenance task {name!r} is already registered")
+            if not callable(fn):
+                raise ValueError("maintenance task must be callable")
+            if (
+                isinstance(interval, bool)
+                or not isinstance(interval, (int, float))
+                or interval <= 0
+            ):
+                raise ValueError("maintenance interval must be > 0")
+            self._maintenance[name] = _MaintenanceTask(
+                name=name,
+                interval=float(interval),
+                fn=fn,
+                run_immediately=run_immediately,
+            )
+
     def open(self) -> App:
         """Start the worker pool, scheduler and crash-recovery loops."""
         with self._lock:
             if self._opened:
                 raise RuntimeError("App is already open")
             self._opened = True
+            self._stop = threading.Event()
+            if self._owns_executor and self._executor_closed:
+                self._executor = Executor()
+                self._registry.set_executor(self._executor)
+                self._executor_closed = False
+            if self._app_scope.closed:
+                self._app_scope = ResourceScope()
+                self._registry.set_app_scope(self._app_scope)
         self._recover_running()
         reaper = threading.Thread(
             target=self._reap_orphans,
@@ -149,18 +224,62 @@ class App:
             )
             thread.start()
             self._threads.append(thread)
+        for task in self._maintenance.values():
+            thread = threading.Thread(
+                target=self._run_maintenance,
+                args=(task,),
+                name=f"crawlflow-maintenance-{task.name}",
+                daemon=True,
+            )
+            thread.start()
+            self._threads.append(thread)
         return self
 
-    def close(self) -> None:
+    def close(self, *, timeout: float = 5.0) -> None:
+        """Stop workers, drain the executor, then dispose run and App resources.
+
+        Active runs are cancelled so cooperative jobs stop promptly. If a
+        background thread is still alive after ``timeout`` the close is refused
+        without disposing any resource, and can be retried once the work ends.
+        """
         self._stop.set()
-        for thread in self._threads:
-            thread.join(timeout=5.0)
+        with self._active_lock:
+            active = list(self._active)
+        for run_id in active:
+            with contextlib.suppress(ControlError):
+                self._control.cancel(run_id=run_id)
+        threads = list(self._threads)
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+        alive = [thread for thread in threads if thread.is_alive()]
+        if alive:
+            raise RuntimeError(
+                f"App.close timed out waiting for {len(alive)} background thread(s)"
+            )
         self._threads.clear()
-        self._registry.close()
         if self._owns_executor:
             self._executor.shutdown(wait=True)
+            self._executor_closed = True
+        self._registry.close()
+        for key, error in self._app_scope.close():
+            logger.error("resource cleanup failed for key %r: %s", key, error)
         with self._lock:
             self._opened = False
+
+    def _run_maintenance(self, task: _MaintenanceTask) -> None:
+        stop = self._stop
+        if task.run_immediately and not stop.is_set():
+            self._invoke_maintenance(task)
+        while not stop.wait(task.interval):
+            self._invoke_maintenance(task)
+
+    def _invoke_maintenance(self, task: _MaintenanceTask) -> None:
+        try:
+            task.fn(self._stop)
+        except Exception:  # noqa: BLE001 - a task failure must not stop the loop
+            logger.exception("maintenance task %r failed", task.name)
 
     def __enter__(self) -> App:
         return self.open()
@@ -188,6 +307,10 @@ class App:
             raise ValueError("delay must be >= 0")
         normalized_labels = _normalize_labels(labels)
         resolved = run_id if run_id is not None else uuid.uuid4().hex[:12]
+        if not isinstance(resolved, str) or not _RUN_ID_PATTERN.fullmatch(resolved):
+            raise ValueError(
+                "run_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            )
         engine = self._registry.engine(flow)
         use_admission = (
             self._max_active_runs is not None or self._label_limits is not None
@@ -226,13 +349,40 @@ class App:
         self._control.resume(run_id=run_id)
         return self._store.snapshot(run_id=run_id) or snapshot
 
-    def router(
-        self, *, prefix: str = "/runs", ui_prefix: str | None = "/ui"
+    def api_router(
+        self,
+        *,
+        prefix: str = "/api/v1",
+        auth: Callable[..., Any] | None = None,
+        ui: bool | None = None,
+        ui_prefix: str | None = "/ui",
     ) -> Any:
-        """FastAPI router with control-plane routes, start, flows and the console."""
-        from .control.fastapi import build_app_router
+        """FastAPI router exposing the versioned REST API and optional console.
 
-        return build_app_router(app=self, prefix=prefix, ui_prefix=ui_prefix)
+        ``auth`` is an optional FastAPI dependency applied to every resource
+        route and to the optional console (``/health`` stays public).
+        ``ui=None`` inherits the ``App(ui=...)`` setting; ``ui_prefix=None``
+        disables the console. Requires the ``crawlflow[fastapi]`` extra.
+        """
+        try:
+            importlib.import_module("fastapi")
+        except ImportError as error:
+            raise RuntimeError(
+                "App.api_router() requires the 'fastapi' extra: "
+                "pip install 'crawlflow[fastapi]'"
+            ) from error
+        from .control.rest import build_api_router
+
+        return build_api_router(
+            app=self,
+            prefix=prefix,
+            auth=auth,
+            ui=ui,
+            ui_prefix=ui_prefix,
+        )
+
+    def _flow(self, name: str) -> Flow[Any]:
+        return self._registry._flow(name)
 
     # -------------------------------------------------------------- internals
 
@@ -327,7 +477,7 @@ class App:
             try:
                 if self._store.run_owner(run_id=summary.run_id) is not None:
                     continue
-                if self._store.next_pending_due(run_id=summary.run_id) is not None:
+                if self._store.has_open_command(run_id=summary.run_id):
                     continue
                 self._store.enqueue_command(
                     run_id=summary.run_id, kind=CommandKind.START

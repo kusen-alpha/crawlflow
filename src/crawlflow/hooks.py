@@ -10,8 +10,11 @@ from typing import Any
 from .state import (
     Command,
     CommandKind,
+    EventPosition,
     EventType,
+    ResourceLease,
     RunEvent,
+    RunQuery,
     RunSnapshot,
     RunStatus,
     RunSummary,
@@ -127,8 +130,28 @@ class EventHooks:
         run_id: str,
         after_seq: int | None = None,
         limit: int | None = None,
+        before_seq: int | None = None,
+        tail: bool = False,
     ) -> list[RunEvent]:
-        return self._store.events(run_id=run_id, after_seq=after_seq, limit=limit)
+        return self._store.events(
+            run_id=run_id,
+            after_seq=after_seq,
+            limit=limit,
+            before_seq=before_seq,
+            tail=tail,
+        )
+
+    def all_events(
+        self,
+        *,
+        after: EventPosition | None = None,
+        run_id: str | None = None,
+        types: Sequence[EventType] | None = None,
+        limit: int = 50,
+    ) -> list[RunEvent]:
+        return self._store.all_events(
+            after=after, run_id=run_id, types=types, limit=limit
+        )
 
     def runs(
         self,
@@ -140,6 +163,18 @@ class EventHooks:
         if labels is None:
             return self._store.runs(status=status, limit=limit)
         return self._store.runs(status=status, labels=labels, limit=limit)
+
+    def query_runs(self, *, query: RunQuery) -> list[RunSummary]:
+        return self._store.query_runs(query=query)
+
+    def count_runs(self, *, query: RunQuery) -> int:
+        return self._store.count_runs(query=query)
+
+    def run_counts(self, *, query: RunQuery) -> dict[str, dict[str, int]]:
+        return self._store.run_counts(query=query)
+
+    def last_event_position(self) -> EventPosition | None:
+        return self._store.last_event_position()
 
     def enqueue_command(
         self,
@@ -171,6 +206,16 @@ class EventHooks:
     def has_open_command(self, *, run_id: str) -> bool:
         return self._store.has_open_command(run_id=run_id)
 
+    def commands(
+        self, *, run_id: str | None = None, limit: int = 100
+    ) -> list[Command]:
+        return self._store.commands(run_id=run_id, limit=limit)
+
+    def delete_run(
+        self, *, run_id: str, expected_version: int | None = None
+    ) -> None:
+        self._store.delete_run(run_id=run_id, expected_version=expected_version)
+
     def try_admit_run(
         self,
         *,
@@ -186,8 +231,20 @@ class EventHooks:
             now=now,
         )
 
-    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord:
-        return self._store.add_signal(run_id=run_id, name=name, payload=payload)
+    def add_signal(
+        self,
+        *,
+        run_id: str,
+        name: str,
+        payload: Any = None,
+        signal_id: str | None = None,
+    ) -> tuple[SignalRecord, bool]:
+        return self._store.add_signal(
+            run_id=run_id, name=name, payload=payload, signal_id=signal_id
+        )
+
+    def signal_record(self, *, signal_id: str) -> SignalRecord | None:
+        return self._store.signal_record(signal_id=signal_id)
 
     def pending_signals(
         self, *, run_id: str, name: str | None = None
@@ -218,3 +275,30 @@ class EventHooks:
 
     def run_owner(self, *, run_id: str) -> str | None:
         return self._store.run_owner(run_id=run_id)
+
+    def claim_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool:
+        return self._store.claim_resource(
+            kind=kind, id=id, owner=owner, lease=lease
+        )
+
+    def renew_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool:
+        return self._store.renew_resource(
+            kind=kind, id=id, owner=owner, lease=lease
+        )
+
+    def release_resource(self, *, kind: str, id: str, owner: str) -> None:
+        self._store.release_resource(kind=kind, id=id, owner=owner)
+
+    def resource_lease(self, *, kind: str, id: str) -> ResourceLease | None:
+        return self._store.resource_lease(kind=kind, id=id)
+
+    def resources(
+        self, *, kind: str | None = None, limit: int = 50
+    ) -> list[ResourceLease]:
+        if kind is None:
+            return self._store.resources(limit=limit)
+        return self._store.resources(kind=kind, limit=limit)

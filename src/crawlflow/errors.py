@@ -11,6 +11,18 @@ class FlowConfigError(CrawlflowError):
     """The flow definition is invalid (empty, duplicate or missing stage names)."""
 
 
+class ResourceError(CrawlflowError):
+    """A runtime resource could not be scoped, resolved or released."""
+
+
+class ResourceStaleError(ResourceError):
+    """A resolved resource failed identity verification against its ref."""
+
+
+class ResourceLeaseError(ResourceError):
+    """A resource lease is already held by another owner."""
+
+
 class RunExistsError(CrawlflowError):
     """A run with the same run_id already exists in the store."""
 
@@ -29,6 +41,10 @@ class RunLockedError(CrawlflowError):
 
 class StateSerializationError(CrawlflowError):
     """A state payload cannot be encoded by the store's codec."""
+
+
+class SignalConflictError(CrawlflowError):
+    """An idempotency key was reused for a different signal payload."""
 
 
 class RunInterrupted(CrawlflowError):

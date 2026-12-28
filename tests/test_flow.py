@@ -3,14 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from helpers import link
+from helpers import link, stage
 
 from crawlflow import (
-    Backend,
-    Context,
     Flow,
     FlowConfigError,
-    FunctionStage,
     Hooks,
     InMemoryStateStore,
     Job,
@@ -18,9 +15,9 @@ from crawlflow import (
     Policy,
     RetryPolicy,
     Stage,
+    as_stage,
     job,
     parallel,
-    stage,
 )
 
 
@@ -66,14 +63,20 @@ def test_stage_without_name_rejected() -> None:
         Flow(name="f", entry=Anonymous())
 
 
-def test_plain_callable_uses_function_name() -> None:
+def test_plain_callable_is_rejected_as_stage() -> None:
     def collect(ctx: Any) -> None:
         pass
 
-    flow = Flow(name="f", entry=collect)
+    with pytest.raises(FlowConfigError, match="cannot use"):
+        Flow(name="f", entry=collect)  # type: ignore[arg-type]
 
-    assert [item.name for item in flow.stages] == ["collect"]
-    assert isinstance(flow.stages[0], FunctionStage)
+    left = _stage_type("left")()
+    left.next_stages = (collect,)
+    with pytest.raises(FlowConfigError, match="cannot use"):
+        Flow(name="f", entry=left)
+
+    with pytest.raises(FlowConfigError, match="accepts Job instances or Stage definitions"):
+        parallel(collect)  # type: ignore[arg-type]
 
 
 def test_stage_class_is_instantiated() -> None:
@@ -160,6 +163,21 @@ def test_describe_lists_stages_and_jobs_in_order() -> None:
     assert "  parse  jobs=(parse_a, parse_b)" in text
 
 
+def test_flow_exposes_compiled_plan_interface() -> None:
+    from crawlflow.plan import FlowPlan
+
+    left = _stage_type("left")()
+    right = _stage_type("right")()
+    left.next_stages = (right,)
+    flow = Flow(name="plan", entry=left)
+    assert isinstance(flow.plan, FlowPlan)
+    assert flow.plan.stages == flow.stages == (left, right)
+    assert flow.plan.stage("right") is right
+    assert flow.plan.index_of("right") == 1
+    assert flow.plan.entry_executor is flow.entry_executor
+    assert flow.plan.payload()["entry"] == "left"
+
+
 def test_flow_rejects_non_policy_policies() -> None:
     with pytest.raises(FlowConfigError, match="policies must be Policy instances"):
         Flow(
@@ -200,7 +218,11 @@ def test_parallel_group_carries_worker_limit() -> None:
 
 def test_stage_validation_errors() -> None:
     with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
-        Flow(name="f", entry=_stage_type("a", executor="greenlet"))
+        Flow(
+            name="f",
+            entry=_stage_type("a"),
+            entry_executor="greenlet",
+        )
     with pytest.raises(FlowConfigError, match="policies must be a tuple of Policy"):
         Flow(name="f", entry=_stage_type("a", policies=["bad"]))
     with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
@@ -244,18 +266,15 @@ def test_job_validation_errors() -> None:
             entry=Stage(name="s", jobs=(Job(fn, name="j", retry="fast"),)),  # type: ignore[arg-type]
         )
     with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
-        Flow(
-            name="f",
-            entry=Stage(name="s", jobs=(Job(fn, name="j", executor="gpu"),)),
-        )
-    with pytest.raises(FlowConfigError, match="nested process job"):
+        parallel(Job(fn, name="j"), executor="gpu")
+    with pytest.raises(FlowConfigError, match="nested process"):
         Flow(
             name="f",
             entry=Stage(
                 name="s",
-                executor="process",
-                jobs=(Job(fn, name="j", executor="process"),),
+                jobs=(parallel(Job(fn, name="j"), executor="process"),),
             ),
+            entry_executor="process",
         )
 
 
@@ -263,16 +282,12 @@ def test_job_validates_at_definition_time() -> None:
     def fn(ctx: Any) -> None:
         pass
 
-    assert Job(fn, name="j").executor is None
-    assert Job(fn, name="j", executor="process").executor is Backend.PROCESS
     with pytest.raises(FlowConfigError, match="job must have a non-empty name"):
         Job(fn, name="")
     with pytest.raises(FlowConfigError, match="timeout must be positive"):
         Job(fn, name="j", timeout=0)
     with pytest.raises(FlowConfigError, match="retry must be a RetryPolicy"):
         Job(fn, name="j", retry="fast")  # type: ignore[arg-type]
-    with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
-        Job(fn, name="j", executor="gpu")
     with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
         Job(fn, name="j", hooks="bad")  # type: ignore[arg-type]
     with pytest.raises(FlowConfigError, match="must accept 1 argument"):
@@ -283,10 +298,7 @@ def test_stage_validates_at_definition_time() -> None:
     def fn(ctx: Any) -> None:
         pass
 
-    stage = Stage(name="s", jobs=(Job(fn, name="j"),))
-    assert stage.executor is Backend.THREAD
-    with pytest.raises(FlowConfigError, match="executor must be 'thread' or 'process'"):
-        Stage(name="s", jobs=(Job(fn, name="j"),), executor="gpu")
+    Stage(name="s", jobs=(Job(fn, name="j"),))
     with pytest.raises(FlowConfigError, match="policies must be a tuple of Policy"):
         Stage(name="s", jobs=(Job(fn, name="j"),), policies=["bad"])  # type: ignore[arg-type]
     with pytest.raises(FlowConfigError, match="hooks must be a Hooks instance"):
@@ -323,21 +335,24 @@ def test_hook_arity_and_instance_validation() -> None:
 def test_parallel_requires_entries() -> None:
     with pytest.raises(FlowConfigError, match="requires at least one entry"):
         parallel()
-    with pytest.raises(FlowConfigError, match="accepts Job instances or stage definitions"):
+    with pytest.raises(FlowConfigError, match="accepts Job instances or Stage definitions"):
         parallel("nope")  # type: ignore[arg-type]
 
 
-def test_function_stage_and_stage_decorator_defaults() -> None:
-    def fn(ctx: Context[dict[str, Any]]) -> None:
+def test_as_stage_normalizes_only_stage_instances_and_classes() -> None:
+    class Named(Stage[dict[str, Any]]):
+        name = "named"
+        jobs = (Job(lambda ctx: None, name="named"),)
+
+    instance = Named()
+    assert as_stage(instance) is instance
+    assert isinstance(as_stage(Named), Named)
+
+    def fn(ctx: Any) -> None:
         pass
 
-    direct = FunctionStage(fn)
-    decorated = stage(name="named", policies=(Policy(key="p"),))(fn)
-    assert direct.name == "fn"
-    assert decorated.name == "named"
-    assert decorated.policies[0].key == "p"
-    flow = Flow(name="f", entry=link(direct, decorated))
-    assert [item.name for item in flow.stages] == ["fn", "named"]
+    with pytest.raises(FlowConfigError, match="cannot use"):
+        as_stage(fn)
 
 
 def test_retry_policy_validation_errors() -> None:
@@ -481,3 +496,102 @@ def test_parallel_stage_cycle_and_duplicates_rejected() -> None:
     entry.next_stages = parallel(left, right)
     with pytest.raises(FlowConfigError, match="duplicate stage name 'same'"):
         Flow(name="f", entry=entry)
+
+
+def test_stage_and_job_descriptions_in_plan_payload() -> None:
+    def raw_job(ctx: Any) -> None:
+        """Do the raw step.
+
+        Second paragraph stays indented.
+        """
+        return None
+
+    def blank_job(ctx: Any) -> None:
+        """   \n   """
+        return None
+
+    async def async_job(ctx: Any) -> None:
+        """Run asynchronously."""
+        return None
+
+    class Base(Stage[dict[str, Any]]):
+        """Base stage doc."""
+
+        jobs = (
+            Job(raw_job, name="raw"),
+            Job(
+                async_job,
+                name="async",
+                timeout=2.5,
+                retry=RetryPolicy(max_attempts=3, backoff=0.25),
+                on_error="skip",
+            ),
+        )
+
+    class Child(Base):
+        """Child stage doc."""
+
+        name = "child"
+
+    class Inherited(Base):
+        name = "inherited"
+
+    class Bare(Stage[dict[str, Any]]):
+        name = "bare"
+        jobs = (Job(blank_job, name="blank"),)
+
+    direct = stage(name="direct")(raw_job)
+
+    assert Child().description == "Child stage doc."
+    assert Inherited().description == "Base stage doc."
+    assert Bare().description is None
+    assert direct.description is None
+    assert Job(raw_job, name="raw").description == (
+        "Do the raw step.\n\nSecond paragraph stays indented."
+    )
+    assert Job(blank_job, name="blank").description is None
+
+    flow = Flow(name="docs", entry=link(Child, Inherited, Bare, direct))
+    payload = flow.plan.payload()
+    first = payload["stages"][0]
+    assert first["name"] == "child"
+    assert first["description"] == "Child stage doc."
+    assert first["jobs"][0] == {
+        "type": "job",
+        "name": "raw",
+        "description": "Do the raw step.\n\nSecond paragraph stays indented.",
+        "timeout": None,
+        "on_error": "abort",
+        "is_async": False,
+        "retry": {"max_attempts": 1, "backoff": 0.0},
+    }
+    assert first["jobs"][1] == {
+        "type": "job",
+        "name": "async",
+        "description": "Run asynchronously.",
+        "timeout": 2.5,
+        "on_error": "skip",
+        "is_async": True,
+        "retry": {"max_attempts": 3, "backoff": 0.25},
+    }
+    assert payload["stages"][1]["description"] == "Base stage doc."
+    assert payload["stages"][2]["description"] is None
+    assert payload["stages"][2]["jobs"][0]["description"] is None
+    assert payload["stages"][3]["description"] is None
+    assert payload["plan"]["description"] == "Child stage doc."
+
+    class MethodStage(Stage[dict[str, Any]]):
+        """Method stage doc."""
+
+        name = "method"
+
+        @job(name="fetch")
+        def fetch(self, ctx: Any) -> None:
+            """Fetch from the network."""
+            return None
+
+        jobs = (fetch,)
+
+    method_payload = Flow(name="methods", entry=MethodStage).plan.payload()
+    assert method_payload["stages"][0]["description"] == "Method stage doc."
+    assert method_payload["stages"][0]["jobs"][0]["description"] == "Fetch from the network."

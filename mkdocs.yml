@@ -95,25 +95,29 @@ markdown_extensions:
 nav:
   - 首页: index.md
   - 上手:
-      - 概览: getting-started/index.md
+      - 上手: getting-started/index.md
       - 安装: getting-started/install.md
       - 第一个流程: getting-started/quickstart.md
   - 指南:
-      - 概览: guides/index.md
+      - 指南: guides/index.md
       - Stage 契约: guides/stages.md
+      - 生命周期钩子: guides/hooks.md
+      - 资源与生命周期: guides/resources.md
+      - 并发与等待: guides/concurrency.md
+      - 可观测性: guides/observability.md
       - 状态存储: guides/state-stores.md
       - 控制面与重试: guides/control-plane.md
       - 部署与安全: guides/deployment.md
       - 迁移备查: guides/migration-notes.md
   - 参考:
-      - 概览: reference/index.md
+      - 参考: reference/index.md
       - Python API: reference/python-api.md
       - 错误处理: reference/errors.md
       - 状态机与事件: reference/state-machine.md
   - 设计与内部:
-      - 概览: design/index.md
+      - 设计与内部: design/index.md
       - 整体架构: design/architecture.md
       - 关键决策: design/decisions.md
   - 贡献:
-      - 概览: contributing/index.md
+      - 贡献: contributing/index.md
       - 测试与工程规范: contributing/testing.md

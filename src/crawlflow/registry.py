@@ -10,6 +10,7 @@ from .engine import Engine
 from .errors import FlowConfigError
 from .executor import Executor
 from .flow import Flow
+from .resources import ResourceScope
 from .state import RunSnapshot, StateStore
 
 
@@ -25,8 +26,10 @@ class FlowRegistry:
         clock: Callable[[], float] | None = None,
         run_lease: float | None = 30.0,
         defer_retries: bool = False,
+        app_scope: ResourceScope | None = None,
     ) -> None:
         self._store = store
+        self._app_scope = app_scope
         self._executor = executor
         self._owns_executor = executor is None
         self._sleep = sleep
@@ -40,6 +43,14 @@ class FlowRegistry:
     @property
     def store(self) -> StateStore:
         return self._store
+
+    def set_app_scope(self, app_scope: ResourceScope) -> None:
+        with self._lock:
+            self._app_scope = app_scope
+
+    def set_executor(self, executor: Executor) -> None:
+        with self._lock:
+            self._executor = executor
 
     @property
     def executor(self) -> Executor:
@@ -58,6 +69,13 @@ class FlowRegistry:
         with self._lock:
             return sorted(self._flows)
 
+    def _flow(self, name: str) -> Flow[Any]:
+        with self._lock:
+            flow = self._flows.get(name)
+            if flow is None:
+                raise FlowConfigError(f"flow {name!r} is not registered")
+            return flow
+
     def engine(self, name: str) -> Engine[Any]:
         with self._lock:
             flow = self._flows.get(name)
@@ -72,6 +90,7 @@ class FlowRegistry:
                     clock=self._clock,
                     run_lease=self._run_lease,
                     defer_retries=self._defer_retries,
+                    app_scope=self._app_scope,
                 )
                 self._engines[name] = engine
             return engine

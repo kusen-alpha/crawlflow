@@ -2,16 +2,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from helpers import link
+from helpers import link, stage
 
 from crawlflow import (
     ControlPlane,
     EventType,
     Flow,
     InMemoryStateStore,
+    Job,
     RunStatus,
+    Stage,
     StageStatus,
-    stage,
+    parallel,
 )
 
 
@@ -85,3 +87,75 @@ def test_retry_reruns_only_failed_stage() -> None:
     assert snapshot.stages["middle"].visits == 1
     assert snapshot.stages["bad"].visits == 2
     assert snapshot.stages["tail"].visits == 1
+
+
+def test_retry_single_job_keeps_other_failures() -> None:
+    import threading
+
+    barrier = threading.Barrier(2)
+    flags = {"a": True, "b": True}
+    calls = {"a": 0, "b": 0}
+
+    def first(ctx: Any) -> None:
+        calls["a"] += 1
+        if flags["a"]:
+            barrier.wait(timeout=5)
+            raise RuntimeError("a boom")
+        ctx.state["a"] = True
+
+    def optional(ctx: Any) -> None:
+        calls["b"] += 1
+        if flags["b"]:
+            barrier.wait(timeout=5)
+            raise RuntimeError("b boom")
+        ctx.state["b"] = True
+
+    flow = Flow(
+        name="f",
+        entry=Stage(
+            name="s",
+            jobs=(
+                parallel(
+                    Job(first, name="a"),
+                    Job(optional, name="b", on_error="skip"),
+                ),
+            ),
+        ),
+    )
+    store = InMemoryStateStore()
+    engine = flow.build(store=store)
+    try:
+        failed = engine.run(run_id="r1")
+        assert failed.status is RunStatus.FAILED
+        assert failed.stages["s"].status is StageStatus.FAILED
+        assert failed.stages["s"].jobs["a"].status is StageStatus.FAILED
+        assert failed.stages["s"].jobs["b"].status is StageStatus.FAILED
+
+        control = ControlPlane(store=store)
+        flags["b"] = False
+        control.retry(run_id="r1", stage="s", job="b")
+        still_failed = engine.resume(run_id="r1")
+
+        assert still_failed.status is RunStatus.FAILED
+        record = still_failed.stages["s"]
+        assert record.status is StageStatus.FAILED
+        assert "a boom" in (record.error or "")
+        assert record.jobs["a"].status is StageStatus.FAILED
+        assert record.jobs["a"].attempts == 1
+        assert record.jobs["b"].status is StageStatus.SUCCEEDED
+        assert record.jobs["b"].attempts == 2
+
+        flags["a"] = False
+        control.retry(run_id="r1", stage="s", job="a")
+        succeeded = engine.resume(run_id="r1")
+
+        assert succeeded.status is RunStatus.SUCCEEDED
+        final = succeeded.stages["s"]
+        assert final.status is StageStatus.SUCCEEDED
+        assert final.jobs["a"].status is StageStatus.SUCCEEDED
+        assert final.jobs["a"].attempts == 2
+        assert final.jobs["b"].status is StageStatus.SUCCEEDED
+        assert final.jobs["b"].attempts == 2
+        assert succeeded.state == {"a": True, "b": True}
+    finally:
+        engine.close()

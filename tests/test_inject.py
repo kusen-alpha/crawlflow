@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from helpers import chain
+from helpers import chain, stage
 
 from crawlflow import (
     ConflictError,
@@ -12,7 +12,6 @@ from crawlflow import (
     EventType,
     InMemoryStateStore,
     RunStatus,
-    stage,
 )
 
 

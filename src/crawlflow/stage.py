@@ -4,8 +4,7 @@ A :class:`Stage` is an ordered plan of :class:`Job` steps. A plain ``Job`` runs
 after the previous step; :func:`parallel` groups Jobs that may run concurrently,
 capped by the group's ``max_workers``. ``Stage.next_stages`` is a successor plan
 written the same way: a sequence runs serially, a ``parallel(...)`` group runs
-concurrently, capped by its own ``max_workers``. ``@stage`` builds a Stage with
-a single Job, so the 0.3 shape of a stage stays available for simple steps.
+concurrently, capped by its own ``max_workers``.
 """
 
 from __future__ import annotations
@@ -192,6 +191,13 @@ def _normalize_listeners(
     raise FlowConfigError(f"on_{kind} hook must be callable or a sequence of callables")
 
 
+def _clean_doc(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = inspect.cleandoc(raw).strip()
+    return text or None
+
+
 def _validate_callable(fn: Any, arity: int, label: str) -> None:
     try:
         signature = inspect.signature(fn)
@@ -277,7 +283,6 @@ class Job(Generic[S]):
         retry: RetryPolicy | None = None,
         on_error: OnError | str = OnError.ABORT,
         hooks: Hooks[Context[S]] | None = None,
-        executor: Backend | str | None = None,
     ) -> None:
         if isinstance(fn, classmethod):
             raise FlowConfigError(
@@ -297,7 +302,6 @@ class Job(Generic[S]):
                 f"job {self.name!r} has invalid on_error {on_error!r}"
             ) from error
         self.hooks: Hooks[Context[S]] = hooks if hooks is not None else Hooks()
-        self.executor = None if executor is None else _normalize_executor(executor)
         self._is_async = inspect.iscoroutinefunction(fn)
         self._validate()
 
@@ -311,7 +315,6 @@ class Job(Generic[S]):
             retry=self.retry,
             on_error=self.on_error,
             hooks=hooks,
-            executor=self.executor,
         )
         rebound._static = self._static
         rebound._is_async = self._is_async
@@ -326,8 +329,6 @@ class Job(Generic[S]):
             raise FlowConfigError("retry must be a RetryPolicy")
         if not isinstance(self.on_error, OnError):
             raise FlowConfigError("on_error must be OnError")
-        if self.executor is not None:
-            _normalize_executor(self.executor)
         if not isinstance(self.hooks, Hooks):
             raise FlowConfigError("hooks must be a Hooks instance")
         self.hooks.validate()
@@ -339,6 +340,11 @@ class Job(Generic[S]):
     @property
     def is_async(self) -> bool:
         return self._is_async
+
+    @property
+    def description(self) -> str | None:
+        """Docstring of the job callable, if it has one."""
+        return _clean_doc(inspect.getdoc(self._fn))
 
     def __repr__(self) -> str:
         return f"Job({self.name!r})"
@@ -354,31 +360,39 @@ def _validate_workers(value: int | None) -> None:
 
 @dataclass(frozen=True)
 class Group(Generic[T]):
-    """Entries that may run concurrently, capped by ``max_workers``."""
+    """Entries that may run concurrently in one group-owned pool.
+
+    ``executor`` declares the pool backend (``None`` means ``thread``) and
+    ``max_workers`` is its size.
+    """
 
     items: tuple[T, ...]
     max_workers: int | None = None
+    executor: Backend = Backend.THREAD
 
     def __post_init__(self) -> None:
         if not self.items:
             raise FlowConfigError("parallel group requires at least one entry")
         _validate_workers(self.max_workers)
+        if self.executor is None:
+            object.__setattr__(self, "executor", Backend.THREAD)
+        elif not isinstance(self.executor, Backend):
+            object.__setattr__(self, "executor", _normalize_executor(self.executor))
 
 
 class JobGroup(Group[Job[Any]]):
-    """Jobs that may run concurrently.
+    """Jobs that may run concurrently in one group-owned pool.
 
-    ``max_workers=None`` starts every job at once; a positive integer caps how
-    many run at the same time, and ``1`` degrades the group to declaration
-    order.
+    ``max_workers=None`` starts every job at once; a positive integer caps the
+    pool size, and ``1`` degrades the group to declaration order.
     """
 
 
 class StageGroup(Group[Any]):
-    """Successor stages that may run concurrently.
+    """Successor stages that may run concurrently in one group-owned pool.
 
     ``max_workers`` has the same meaning as on :class:`JobGroup`. Entries are
-    normalized to ``StageNode`` instances by :class:`Flow`.
+    normalized to ``StageNode`` instances by :class:`FlowPlan`.
     """
 
 
@@ -402,7 +416,6 @@ def job(
     retry: RetryPolicy | None = None,
     on_error: OnError | str = OnError.ABORT,
     hooks: Hooks[Context[Any]] | None = None,
-    executor: Backend | str | None = None,
 ) -> Callable[[JobCallable], Job[Any]]:
     """Decorator form for defining a job from a function."""
 
@@ -414,42 +427,45 @@ def job(
             retry=retry,
             on_error=on_error,
             hooks=hooks,
-            executor=executor,
         )
 
     return decorate
 
 
 def parallel(
-    *items: Job[Any] | NextStage, max_workers: int | None = None
+    *items: Job[Any] | NextStage,
+    max_workers: int | None = None,
+    executor: Backend | str | None = None,
 ) -> JobGroup | StageGroup:
-    """Group entries so they may execute concurrently.
+    """Group entries so they may execute concurrently in one group-owned pool.
 
     Passing only :class:`Job` instances builds a :class:`JobGroup`. Passing
     only stage definitions (instances, classes or callables) builds a
-    :class:`StageGroup`. Mixing the two is rejected. ``max_workers=None``
-    starts every entry at once; a positive integer caps concurrency, and ``1``
+    :class:`StageGroup`. Mixing the two is rejected. ``executor`` selects the
+    pool backend (``"thread"`` default or ``"process"``). ``max_workers=None``
+    starts every entry at once; a positive integer sizes the pool, and ``1``
     serializes the group in declaration order.
     """
     if not items:
         raise FlowConfigError("parallel() requires at least one entry")
     _validate_workers(max_workers)
+    normalized = (
+        Backend.THREAD if executor is None else _normalize_executor(executor)
+    )
     job_items = tuple(item for item in items if isinstance(item, Job))
     if len(job_items) == len(items):
-        return JobGroup(job_items, max_workers)
+        return JobGroup(job_items, max_workers, normalized)
     if job_items:
         raise FlowConfigError("parallel() cannot mix Job and Stage entries")
     for item in items:
-        is_stage = (
-            isinstance(item, Stage)
-            or (isinstance(item, type) and issubclass(item, Stage))
-            or (callable(item) and not isinstance(item, type))
+        is_stage = isinstance(item, Stage) or (
+            isinstance(item, type) and issubclass(item, Stage)
         )
         if not is_stage:
             raise FlowConfigError(
-                f"parallel() accepts Job instances or stage definitions, got {item!r}"
+                f"parallel() accepts Job instances or Stage definitions, got {item!r}"
             )
-    return StageGroup(tuple(items), max_workers)
+    return StageGroup(tuple(items), max_workers, normalized)
 
 
 def _bind_step(cls: type[Any], owner: Any, step: Any) -> Any:
@@ -457,6 +473,7 @@ def _bind_step(cls: type[Any], owner: Any, step: Any) -> Any:
         return JobGroup(
             tuple(_bind_job(cls, owner, job) for job in step.items),
             step.max_workers,
+            step.executor,
         )
     return _bind_job(cls, owner, step)
 
@@ -473,8 +490,6 @@ class Stage(Generic[S]):
     name: str = ""
     #: Coordination policies acquired around this stage's own execution.
     policies: tuple[Policy, ...] = ()
-    #: Execution backend for the whole stage attempt.
-    executor: Backend = Backend.THREAD
     #: Ordered Job plan: a Job is serial, a JobGroup may run concurrently
     #: (see :func:`parallel`). A single step may be written directly; multiple
     #: steps use a sequence.
@@ -495,7 +510,6 @@ class Stage(Generic[S]):
         jobs: JobPlan | None = None,
         policies: tuple[Policy, ...] | None = None,
         hooks: Hooks[Context[Any]] | None = None,
-        executor: Backend | str | None = None,
     ) -> None:
         if name is not None:
             self.name = name
@@ -505,8 +519,6 @@ class Stage(Generic[S]):
             self.policies = policies
         if hooks is not None:
             self.hooks = hooks
-        if executor is not None:
-            self.executor = _normalize_executor(executor)
         configured = self.hooks if self.hooks is not None else Hooks()
         if not isinstance(configured, Hooks):
             raise FlowConfigError(f"stage {self.name!r} hooks must be a Hooks instance")
@@ -514,7 +526,6 @@ class Stage(Generic[S]):
             _bind_step(type(self), self, step) for step in plan_items(self.jobs)
         )
         self.hooks = _bind_hooks(type(self), self, configured)
-        self.executor = _normalize_executor(self.executor)
         self._validate()
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -533,7 +544,6 @@ class Stage(Generic[S]):
     def _validate(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise FlowConfigError(f"stage {self!r} must have a non-empty name")
-        _normalize_executor(self.executor)
         if not isinstance(self.policies, tuple) or not all(
             isinstance(policy, Policy) for policy in self.policies
         ):
@@ -571,11 +581,16 @@ class Stage(Generic[S]):
                     )
                 seen.add(job.name)
                 job._validate()
-                if self.executor == Backend.PROCESS and job.executor == Backend.PROCESS:
-                    raise FlowConfigError(
-                        f"stage {self.name!r} already uses the process executor; "
-                        f"nested process job {job.name!r} is not supported"
-                    )
+
+    @property
+    def description(self) -> str | None:
+        """Docstring declared on a Stage subclass, if any."""
+        mro = type(self).__mro__
+        for cls in mro[: mro.index(Stage)]:
+            doc = _clean_doc(cls.__dict__.get("__doc__"))
+            if doc is not None:
+                return doc
+        return None
 
     def iter_jobs(self) -> tuple[Job[Any], ...]:
         """Every job of the plan in declaration order."""
@@ -586,59 +601,14 @@ class Stage(Generic[S]):
         )
 
 
-NextStage = Stage[Any] | type[Stage[Any]] | Callable[[Context[Any]], Any]
+NextStage = Stage[Any] | type[Stage[Any]]
 NextStagePlan = NextStage | StageGroup | Sequence[NextStage | StageGroup]
 
 
-class FunctionStage(Stage[Any]):
-    """Adapter that turns a single callable into a one-job stage."""
-
-    def __init__(
-        self,
-        fn: JobCallable,
-        *,
-        name: str | None = None,
-        policies: tuple[Policy, ...] = (),
-        hooks: Hooks[Context[Any]] | None = None,
-        executor: Backend | str = Backend.THREAD,
-    ) -> None:
-        resolved = name if name is not None else getattr(fn, "__name__", "")
-        super().__init__(
-            name=resolved,
-            jobs=(Job(fn, name=resolved),),
-            policies=policies,
-            hooks=hooks,
-            executor=executor,
-        )
-
-
-def stage(
-    *,
-    name: str | None = None,
-    policies: tuple[Policy, ...] = (),
-    hooks: Hooks[Context[Any]] | None = None,
-    executor: Backend | str = Backend.THREAD,
-) -> Callable[[JobCallable], FunctionStage]:
-    """Decorator form for defining a single-job stage from a function."""
-
-    def decorate(fn: JobCallable) -> FunctionStage:
-        return FunctionStage(
-            fn,
-            name=name,
-            policies=policies,
-            hooks=hooks,
-            executor=executor,
-        )
-
-    return decorate
-
-
 def as_stage(item: Any) -> Stage[Any]:
-    """Normalize a stage instance, stage class or plain callable into a stage."""
+    """Normalize a stage instance or stage class into a stage instance."""
     if isinstance(item, Stage):
         return item
     if isinstance(item, type) and issubclass(item, Stage):
         return item()
-    if callable(item):
-        return FunctionStage(item)
     raise FlowConfigError(f"cannot use {item!r} as a stage")

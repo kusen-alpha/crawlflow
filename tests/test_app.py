@@ -4,7 +4,7 @@ import time
 from typing import Any
 
 import pytest
-from helpers import chain, make_snapshot, wait_until
+from helpers import chain, make_snapshot, stage, wait_until
 
 from crawlflow import (
     App,
@@ -20,7 +20,6 @@ from crawlflow import (
     RunExistsError,
     RunNotFoundError,
     RunStatus,
-    stage,
 )
 from crawlflow.worker import claim_and_run
 
@@ -180,40 +179,6 @@ def test_claim_renews_lease_while_running() -> None:
 
     claim_and_run(store=store, worker_id="w1", runner=runner)
     assert observed["other"] is None
-
-
-def test_app_router_start_flows_and_errors() -> None:
-    pytest.importorskip("fastapi")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    app_obj = App(store=InMemoryStateStore(), flows=[quick_flow()])
-    app_obj.open()
-    try:
-        api = FastAPI()
-        api.include_router(app_obj.router())
-        client = TestClient(api)
-
-        flows = client.get("/flows")
-        assert flows.status_code == 200
-        assert flows.json() == {"flows": ["quick"]}
-
-        started = client.post("/runs", json={"flow": "quick", "run_id": "http-1"})
-        assert started.status_code == 202
-        assert started.json()["run_id"] == "http-1"
-        wait_status(app_obj, "http-1", RunStatus.SUCCEEDED)
-
-        duplicate = client.post("/runs", json={"flow": "quick", "run_id": "http-1"})
-        assert duplicate.status_code == 409
-
-        unknown = client.post("/runs", json={"flow": "missing"})
-        assert unknown.status_code == 404
-
-        listed = client.get("/runs")
-        assert listed.status_code == 200
-        assert listed.json()[0]["run_id"] == "http-1"
-    finally:
-        app_obj.close()
 
 
 # --------------------------------------------------------------- construction

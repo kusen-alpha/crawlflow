@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 import pytest
-from helpers import chain, link, wait_until
+from helpers import chain, link, stage, wait_until
 
 import crawlflow.engine as engine_module
 from crawlflow import (
@@ -28,7 +28,6 @@ from crawlflow import (
     Stage,
     StageStatus,
     job,
-    stage,
 )
 from crawlflow.stage import _is_owner_method
 
@@ -368,17 +367,20 @@ def test_hook_signatures_are_validated() -> None:
         flow.hooks.on_error(bad_error)
         Flow(
             name="bad",
-            entry=_noop,
+            entry=Stage(name="s", jobs=(Job(_noop, name="j"),)),
             hooks=flow.hooks,
         )
 
+    stage_obj = Stage(name="s", jobs=(Job(_noop, name="j"),))
     with pytest.raises(FlowConfigError):
-        Flow(  # type: ignore[arg-type]
-            name="f", entry=_noop, hooks=Hooks(on_error=lambda payload: None)
+        Flow(
+            name="f",
+            entry=stage_obj,
+            hooks=Hooks(on_error=lambda payload: None),  # type: ignore[arg-type]
         )
 
     with pytest.raises(FlowConfigError):
-        Flow(name="f", entry=_noop, hooks=object())  # type: ignore[arg-type]
+        Flow(name="f", entry=stage_obj, hooks=object())  # type: ignore[arg-type]
     with pytest.raises(FlowConfigError):
         Stage(name="s", jobs=(Job(_noop, name="j"),), hooks=object())  # type: ignore[arg-type]
 
@@ -1082,7 +1084,7 @@ def test_run_interrupted_triggers_error_hooks_once_without_retrying() -> None:
 
 
 def test_run_hook_without_hooks_is_a_noop() -> None:
-    flow = chain("f", _noop)
+    flow = chain("f", Stage(name="s", jobs=(Job(_noop, name="j"),)))
     engine = flow.build(store=InMemoryStateStore(), run_lease=None)
     try:
         engine._run_hook(None, "start", "label")
@@ -1227,13 +1229,17 @@ def test_flow_start_failure_fails_run_without_executing_stages() -> None:
         errors.append(error)
         snapshot.state["handled"] = True
 
-    flow = Flow(name="f", entry=_noop, hooks=hooks)
+    flow = Flow(
+        name="f",
+        entry=Stage(name="s", jobs=(Job(_noop, name="j"),)),
+        hooks=hooks,
+    )
     store = InMemoryStateStore()
     snapshot, _ = run_flow(flow, store)
 
     assert snapshot.status is RunStatus.FAILED
     assert "flow start boom" in (snapshot.error or "")
-    assert snapshot.stages["_noop"].visits == 0
+    assert snapshot.stages["s"].visits == 0
     assert events_error_contains(errors, "flow start boom")
     assert snapshot.state == {"handled": True}
     assert EventType.STAGE_STARTED not in event_types(store)

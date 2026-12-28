@@ -19,7 +19,7 @@ from concurrent.futures import Future
 from typing import Any
 
 import pytest
-from helpers import chain, link, make_snapshot, wait_until
+from helpers import chain, link, make_snapshot, stage, wait_until
 
 import crawlflow.engine as engine_module
 from crawlflow import (
@@ -40,7 +40,6 @@ from crawlflow import (
     SnapshotConflictError,
     Stage,
     StageStatus,
-    stage,
 )
 
 

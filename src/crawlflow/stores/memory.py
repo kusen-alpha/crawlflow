@@ -13,6 +13,7 @@ from ..errors import (
     CommandError,
     RunExistsError,
     RunNotFoundError,
+    SignalConflictError,
     SnapshotConflictError,
     StateSerializationError,
 )
@@ -21,13 +22,18 @@ from ..state import (
     Command,
     CommandKind,
     CommandStatus,
+    EventPosition,
+    EventType,
     JsonCodec,
+    ResourceLease,
     RunEvent,
+    RunQuery,
     RunSnapshot,
     RunStatus,
     RunSummary,
     SignalRecord,
     StateStore,
+    validate_resource_call,
 )
 
 
@@ -57,6 +63,7 @@ class InMemoryStateStore:
         self._commands: dict[str, Command] = {}
         self._leases: dict[str, tuple[str, float]] = {}
         self._signals: dict[str, SignalRecord] = {}
+        self._resource_leases: dict[tuple[str, str], ResourceLease] = {}
 
     @property
     def command_lease(self) -> float | None:
@@ -147,16 +154,51 @@ class InMemoryStateStore:
         run_id: str,
         after_seq: int | None = None,
         limit: int | None = None,
+        before_seq: int | None = None,
+        tail: bool = False,
     ) -> list[RunEvent]:
         with self._lock:
             timeline = self._events.get(run_id)
             if timeline is None:
                 return []
-            threshold = after_seq if after_seq is not None else 0
+            if tail:
+                pool = timeline if limit is None else timeline[-limit:]
+            elif before_seq is not None:
+                older = [event for event in timeline if event.seq < before_seq]
+                pool = older if limit is None else older[-limit:]
+            else:
+                threshold = after_seq if after_seq is not None else 0
+                pool = [event for event in timeline if event.seq > threshold]
+                if limit is not None:
+                    pool = pool[:limit]
+            selected = [copy.deepcopy(event) for event in pool]
+        return selected
+
+    def all_events(
+        self,
+        *,
+        after: EventPosition | None = None,
+        run_id: str | None = None,
+        types: Sequence[EventType] | None = None,
+        limit: int = 50,
+    ) -> list[RunEvent]:
+        with self._lock:
             selected = [
-                copy.deepcopy(event) for event in timeline if event.seq > threshold
+                copy.deepcopy(event)
+                for timeline in self._events.values()
+                for event in timeline
+                if (run_id is None or event.run_id == run_id)
+                and (types is None or event.type in types)
             ]
-        return selected if limit is None else selected[:limit]
+        selected.sort(key=lambda item: (item.at, item.run_id, item.seq))
+        if after is not None:
+            marker = (after.at, after.run_id, after.seq)
+            selected = [
+                event
+                for event in selected
+                if (event.at, event.run_id, event.seq) > marker
+            ]
+        return selected[:limit]
 
     def runs(
         self,
@@ -177,6 +219,63 @@ class InMemoryStateStore:
                 found.append(snapshot)
         found.sort(key=lambda item: item.updated_at, reverse=True)
         return [snapshot.summary() for snapshot in found[:limit]]
+
+    def query_runs(self, *, query: RunQuery) -> list[RunSummary]:
+        with self._lock:
+            matched = [
+                snapshot
+                for snapshot in self._runs.values()
+                if _matches_run_query(snapshot, query)
+            ]
+        matched.sort(key=lambda item: _memory_run_sort_key(item, query))
+        if query.after is not None:
+            after_value, after_id = query.after
+            matched = [
+                snapshot
+                for snapshot in matched
+                if _after_cursor(
+                    _run_sort_value(snapshot, query.sort_by),
+                    snapshot.run_id,
+                    after_value,
+                    after_id,
+                    query.descending,
+                )
+            ]
+        return [snapshot.summary() for snapshot in matched[: query.limit]]
+
+    def count_runs(self, *, query: RunQuery) -> int:
+        with self._lock:
+            return sum(
+                1
+                for snapshot in self._runs.values()
+                if _matches_run_query(snapshot, query)
+            )
+
+    def run_counts(self, *, query: RunQuery) -> dict[str, dict[str, int]]:
+        with self._lock:
+            counts: dict[str, dict[str, int]] = {}
+            for snapshot in self._runs.values():
+                if not _matches_run_query(snapshot, query):
+                    continue
+                per_flow = counts.setdefault(snapshot.flow_name, {})
+                key = snapshot.status.value
+                per_flow[key] = per_flow.get(key, 0) + 1
+            return counts
+
+    def last_event_position(self) -> EventPosition | None:
+        with self._lock:
+            latest: RunEvent | None = None
+            for timeline in self._events.values():
+                for event in timeline:
+                    if latest is None or (event.at, event.run_id, event.seq) > (
+                        latest.at,
+                        latest.run_id,
+                        latest.seq,
+                    ):
+                        latest = event
+            if latest is None:
+                return None
+            return EventPosition(at=latest.at, run_id=latest.run_id, seq=latest.seq)
 
     def enqueue_command(
         self,
@@ -253,6 +352,41 @@ class InMemoryStateStore:
                 for item in self._commands.values()
             )
 
+    def commands(
+        self, *, run_id: str | None = None, limit: int = 100
+    ) -> list[Command]:
+        with self._lock:
+            found = [
+                copy.deepcopy(item)
+                for item in self._commands.values()
+                if run_id is None or item.run_id == run_id
+            ]
+        found.sort(key=lambda item: (-item.created_at, item.id))
+        return found[:limit]
+
+    def delete_run(self, *, run_id: str, expected_version: int | None = None) -> None:
+        with self._lock:
+            current = self._runs.get(run_id)
+            if current is None:
+                raise RunNotFoundError(f"run {run_id!r} not found")
+            if expected_version is not None and current.version != expected_version:
+                raise SnapshotConflictError(
+                    f"run {run_id!r} was modified concurrently "
+                    f"(expected version {expected_version}, found {current.version})"
+                )
+            del self._runs[run_id]
+            self._events.pop(run_id, None)
+            self._next_seq.pop(run_id, None)
+            for command_id in [
+                key for key, item in self._commands.items() if item.run_id == run_id
+            ]:
+                del self._commands[command_id]
+            for signal_id in [
+                key for key, item in self._signals.items() if item.run_id == run_id
+            ]:
+                del self._signals[signal_id]
+            self._leases.pop(run_id, None)
+
     def _reclaim_expired(self) -> None:
         if self._command_lease is None:
             return
@@ -319,7 +453,14 @@ class InMemoryStateStore:
             target.updated_at = self._clock() if now is None else now
             return True
 
-    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord:
+    def add_signal(
+        self,
+        *,
+        run_id: str,
+        name: str,
+        payload: Any = None,
+        signal_id: str | None = None,
+    ) -> tuple[SignalRecord, bool]:
         try:
             self._codec.dumps(payload)
         except (TypeError, ValueError) as error:
@@ -327,15 +468,32 @@ class InMemoryStateStore:
         with self._lock:
             if run_id not in self._runs:
                 raise RunNotFoundError(f"run {run_id!r} not found")
+            record_id = signal_id if signal_id is not None else uuid.uuid4().hex
+            existing = self._signals.get(record_id)
+            if existing is not None:
+                if (
+                    existing.run_id != run_id
+                    or existing.name != name
+                    or existing.payload != payload
+                ):
+                    raise SignalConflictError(
+                        f"signal id {record_id!r} was already used with a different request"
+                    )
+                return copy.deepcopy(existing), False
             record = SignalRecord(
-                id=uuid.uuid4().hex,
+                id=record_id,
                 run_id=run_id,
                 name=name,
                 payload=copy.deepcopy(payload),
                 created_at=self._clock(),
             )
             self._signals[record.id] = record
-            return copy.deepcopy(record)
+            return copy.deepcopy(record), True
+
+    def signal_record(self, *, signal_id: str) -> SignalRecord | None:
+        with self._lock:
+            found = self._signals.get(signal_id)
+            return copy.deepcopy(found) if found is not None else None
 
     def pending_signals(
         self, *, run_id: str, name: str | None = None
@@ -394,6 +552,147 @@ class InMemoryStateStore:
             if current is not None and current[1] > self._clock():
                 return current[0]
             return None
+
+    def claim_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool:
+        validate_resource_call(kind=kind, id=id, owner=owner, lease=lease)
+        with self._lock:
+            now = self._clock()
+            key = (kind, id)
+            current = self._resource_leases.get(key)
+            if current is not None and current.expires_at > now and current.owner != owner:
+                return False
+            acquired_at = (
+                current.acquired_at
+                if current is not None and current.owner == owner
+                else now
+            )
+            self._resource_leases[key] = ResourceLease(
+                kind=kind,
+                id=id,
+                owner=owner,
+                acquired_at=acquired_at,
+                expires_at=now + lease,
+            )
+            return True
+
+    def renew_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool:
+        validate_resource_call(kind=kind, id=id, owner=owner, lease=lease)
+        with self._lock:
+            current = self._resource_leases.get((kind, id))
+            if current is None or current.owner != owner:
+                return False
+            self._resource_leases[(kind, id)] = ResourceLease(
+                kind=kind,
+                id=id,
+                owner=owner,
+                acquired_at=current.acquired_at,
+                expires_at=self._clock() + lease,
+            )
+            return True
+
+    def release_resource(self, *, kind: str, id: str, owner: str) -> None:
+        validate_resource_call(kind=kind, id=id, owner=owner)
+        with self._lock:
+            current = self._resource_leases.get((kind, id))
+            if current is not None and current.owner == owner:
+                del self._resource_leases[(kind, id)]
+
+    def resource_lease(self, *, kind: str, id: str) -> ResourceLease | None:
+        validate_resource_call(kind=kind, id=id)
+        with self._lock:
+            return self._resource_leases.get((kind, id))
+
+    def resources(
+        self, *, kind: str | None = None, limit: int = 50
+    ) -> list[ResourceLease]:
+        with self._lock:
+            found = [
+                item
+                for item in self._resource_leases.values()
+                if kind is None or item.kind == kind
+            ]
+        found.sort(key=lambda item: (item.expires_at, item.kind, item.id))
+        return found[:limit]
+
+
+def _run_sort_value(snapshot: RunSnapshot, sort_by: str) -> float | int:
+    if sort_by == "created_at":
+        return snapshot.created_at
+    if sort_by == "priority":
+        return snapshot.priority
+    return snapshot.updated_at
+
+
+def _matches_run_query(snapshot: RunSnapshot, query: RunQuery) -> bool:
+    if query.statuses and snapshot.status not in query.statuses:
+        return False
+    if query.flow_name is not None and snapshot.flow_name != query.flow_name:
+        return False
+    for key, value in query.labels:
+        if snapshot.labels.get(key) != value:
+            return False
+    if query.created_after is not None and snapshot.created_at < query.created_after:
+        return False
+    if query.created_before is not None and snapshot.created_at > query.created_before:
+        return False
+    if query.updated_after is not None and snapshot.updated_at < query.updated_after:
+        return False
+    if query.updated_before is not None and snapshot.updated_at > query.updated_before:
+        return False
+    if query.q:
+        haystack = _run_search_haystack(snapshot, query.q_field)
+        tokens = query.q.casefold().split()
+        if any(token not in haystack for token in tokens):
+            return False
+    return True
+
+
+def _label_search_text(labels: Mapping[str, str]) -> str:
+    parts: list[str] = []
+    for key, value in labels.items():
+        parts.extend((f"{key}={value}", f"{key}:{value}", key, value))
+    return " ".join(parts)
+
+
+def _run_search_haystack(snapshot: RunSnapshot, field: str) -> str:
+    if field == "run_id":
+        return snapshot.run_id.casefold()
+    if field == "flow":
+        return snapshot.flow_name.casefold()
+    if field == "label":
+        return _label_search_text(snapshot.labels).casefold()
+    return " ".join(
+        (
+            snapshot.run_id,
+            snapshot.flow_name,
+            snapshot.status.value,
+            snapshot.error or "",
+            _label_search_text(snapshot.labels),
+        )
+    ).casefold()
+
+
+def _memory_run_sort_key(snapshot: RunSnapshot, query: RunQuery) -> tuple[float | int, str]:
+    value = _run_sort_value(snapshot, query.sort_by)
+    if query.descending:
+        return -value, snapshot.run_id
+    return value, snapshot.run_id
+
+
+def _after_cursor(
+    value: float | int,
+    run_id: str,
+    after_value: float | int,
+    after_id: str,
+    descending: bool,
+) -> bool:
+    if descending:
+        return value < after_value or (value == after_value and run_id > after_id)
+    return value > after_value or (value == after_value and run_id > after_id)
 
 
 __all__ = ["InMemoryStateStore", "StateStore"]

@@ -8,10 +8,32 @@
 
 0.7 是**精简重构**：回到 `App` / `Flow` / `Stage` / `Job` 四段模型。Flow 从入口沿 `next_stages` 展开
 Stage 计划（元组串行、`parallel(...)` 组并行）；Stage 只负责自己的 Job 调度，Job 拥有
-`timeout`/`retry`/`on_error`/`executor` 等执行配置。DAG
+`timeout`/`retry`/`on_error` 等执行配置；执行后端由 `Flow(entry_executor=...)` 与 `parallel(executor=...)` 声明。DAG
 （`entry`/`next_stages`/`next_limit`/环回/`ContractError`）、子 Run（`ctx.spawn`/`ctx.join` 等）、
 `visible_stages`、gevent 自动探测，以及 Stage 级 `timeout`/`retry`/`on_error`/`retry_unfinished` 均被移除。
 **SQLite 表结构有变更且没有迁移路径，0.6 数据库不可原地升级。**
+
+### 0.7 控制台与 REST 增强（增量）
+
+以下增量不改变执行模型与 SQLite schema，但扩展了 REST、控制面与 `StateStore` 协议：
+
+- `ControlPlane.runs_page` / `GET /runs` 新增 `q` 与 `q_field`（`all` / `run_id` / `flow` / `label`）服务端搜索；
+  新增 `ControlPlane.runs_stats` 与 `GET /runs/stats`，返回 `{total, by_status, by_flow}`（状态与 Flow 计数均
+  补齐全部 7 个 Run 状态）。
+- `ControlPlane.retry(..., job=)` 与 `POST /runs/{id}/stages/{stage}/retry?job=` 支持严格单 Job 重试：与 `mode`
+  互斥，只重置目标失败 Job，其它失败 Job 保持；引擎恢复时跳过已失败 Job，若仍有 `on_error="abort"` 的失败
+  Job 则 Stage 仍失败，剩余仅 `skip` 失败时 Stage 可成功。
+- `StateStore.events` 新增关键字参数 `before_seq` 与 `tail`（返回升序列表）；`ControlPlane.events_page` 与
+  `GET /runs/{id}/events` 支持 `before_seq` / `tail`，与 `after_seq` 互斥。`GET /events/stream` 新增
+  `tail=true`，从当前最后事件位置开始、不回放历史（与 `after` 互斥）。
+- `StateStore` 协议新增 `run_counts(query=)` 与 `last_event_position()`；自定义 `StateStore` 实现需补齐这两个
+  方法及 `events` 的新关键字参数，`EventHooks` 已透传。
+- `/ui` 控制台改用 v1 API 的 SSE（全局流 + 单 Run 流，失败自动重连并降级轮询）、服务端搜索/分页与加载更多、
+  聚合统计卡片、Flow 搜索、终态运行单个/批量删除、运行指令历史、事件“加载更早”、快照/事件 JSON 复制、
+  严格单 Job 重试与标题栏状态提醒；流程拓扑节点可点击查看右侧详情（Stage/Job 配置与 docstring 说明）。
+- `Stage.description` / `Job.description` 只读属性与 Flow 计划载荷字段 `description`、`timeout`、`on_error`、
+  `is_async`、`retry` 为增量字段：`Stage` 子类与 Job 函数的 docstring 自动捕获，`JobPlanItem` StageNode 等
+  OpenAPI schema 同步扩展；读取旧字段的客户端不受影响。
 
 ### 破坏性 / 需要处理
 
@@ -20,7 +42,7 @@ Stage 计划（元组串行、`parallel(...)` 组并行）；Stage 只负责自�
 | 0.6（已移除或已变化） | 0.7 | 处理 |
 | --- | --- | --- |
 | `Flow(entry=..., stages=[...])`、`Stage.next_stages`（字符串名多后继 DAG 边）、`Stage.next_limit`、环回 | `Flow(name=..., entry=...)` + `Stage.next_stages` 值计划：元组后继按声明顺序串行，`parallel(...)` 组并行（上限写在组上：`parallel(a, b, max_workers=2)`，`None` 同时启动全部后继）；不能写成方法、不能成环或重复引用 | 后继串行时写成元组；需要并行时用 `parallel(...)` 组并按需写 `max_workers`（缺省 `None` 即全部同时启动）。前向引用可先定义后被引用，或在构建前给实例赋值；跨流程编排仍用多个 Run（`App.start` / `POST /runs`） |
-| Stage 级 `timeout` / `retry` / `on_error` / `retry_unfinished` | 移除；`Stage` 只剩 `name`、`jobs`、`next_stages`、`policies`、`hooks`、`executor`。执行配置全部在 `Job`：`timeout`、`retry=RetryPolicy(max_attempts, backoff)`、`on_error="abort"` / `"skip"` | 把超时/重试/错误策略下移到 Job；默认仍是 Job 级续跑（`partial_state` + `JobSnapshot` 跳过已成功 Job）；整段重跑用控制面 `retry(mode="all")` |
+| Stage 级 `timeout` / `retry` / `on_error` / `retry_unfinished` | 移除；`Stage` 只剩 `name`、`jobs`、`next_stages`、`policies`、`hooks`。执行配置全部在 `Job`：`timeout`、`retry=RetryPolicy(max_attempts, backoff)`、`on_error="abort"` / `"skip"`；执行后端只在 `Flow(entry_executor=...)` 与 `parallel(executor=...)` 声明 | 把超时/重试/错误策略下移到 Job；默认仍是 Job 级续跑（`partial_state` + `JobSnapshot` 跳过已成功 Job）；整段重跑用控制面 `retry(mode="all")` |
 | `Stage.concurrency` | 移除；并发上限改为 `parallel(..., max_workers=...)` 的组选项（`None` 同时启动全部条目，正整数封顶，`1` 串行） | 把原来的 Stage 并发设置移到对应的 `parallel(...)` 调用；`Policy.max_concurrency` 不变 |
 | `Job(required=False)` / `required=True` | `Job(on_error="skip")` / 默认 `on_error="abort"`；`required` 参数删除 | `required=False` 改为 `on_error="skip"`；`required=True` 直接用默认值或显式 `on_error="abort"` |
 | Job 返回 Stage 名触发环回；多个/未知目标抛 `ContractError` | 返回值不再解释为跳转；`ContractError` 删除 | 把循环改写为多个独立 Run 或 Flow 多次调用；单 Run 内用线性 Stage + Job 计划表达固定步骤 |
@@ -121,8 +143,8 @@ for item in items:
         state={"item": item},
         labels={"batch": run_id},
     )
-# 查询进度：app.control.runs(labels={"batch": run_id})
-# 需要等待/握手：业务 Job 内 ctx.wait + app.control.signal，或由外部编排器协调
+# 查询进度：app.control.runs_page(labels={"batch": run_id})["items"]
+# 需要等待/握手：业务 Job 内 ctx.wait + app.control.signal_receipt，或由外部编排器协调
 ```
 
 0.7 没有 `ctx.spawn`/`ctx.join`、`SubRunner`、`SubRunError`、父子运行级联与按父子关系查询的接口；固定条目
@@ -166,14 +188,48 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 - Flow 是从入口沿 `next_stages` 展开的 Stage 计划：元组后继按声明顺序串行，`parallel(...)` 组按组自身的
   `max_workers` 并行（`None` 不限）；任一 Stage 失败后不再启动新 Stage，在飞兄弟跑完后 Run 失败，
   未启动的 Stage 保持 `pending`。
-- Stage 负责 Job 调度（`jobs`/`next_stages`/`policies`/`hooks`/`executor`）；并发上限属于各
-  `parallel(...)` 组。Job 负责执行配置（`timeout`/`retry`/`on_error`/`hooks`/`executor`）并支持同步/异步函数。
+- Stage 负责 Job 调度（`jobs`/`next_stages`/`policies`/`hooks`）；并发上限与池类型属于各
+  `parallel(...)` 组。Job 负责执行配置（`timeout`/`retry`/`on_error`/`hooks`）并支持同步/异步函数；入口
+  Stage 的执行环境由 `Flow(entry_executor=...)` 声明。
 - `on_error="abort"`（默认）失败时组内已启动的 Job 跑完、未启动的不再启动，后续 Job 组停止、Stage 与 Run 失败；
   `on_error="skip"` 记录 Job `failed`，后续 Job 继续，Stage 仍可成功。
 - Job 级续跑默认开启；控制面 `retry` 只接受 `failed` Stage，`mode="unfinished"`（默认）保留已成功 Job 与
   `partial_state`，`mode="all"` 清空二者整段重跑该 Stage。
 - `RunStatus` 为 `queued`/`running`/`waiting`/`paused`/`succeeded`/`failed`/`cancelled`；
   `StageStatus` 为 `pending`/`running`/`succeeded`/`failed`。
+
+### 0.7 后续兼容新增与行为调整
+
+以下为 0.7 内的新增与行为调整（含少量破坏性 API 收敛），SQLite 库无需改动：旧 0.7 库在打开时会自动
+创建 `resource_leases` 表。
+
+- **标准 REST API 为唯一 HTTP 入口**：`App.api_router(prefix="/api/v1", auth=None, ui=None, ui_prefix="/ui")`
+  提供版本化 REST API 与可选单文件控制台（`App(..., ui=True)` 或 `api_router(ui=True)` 开启，显式 `False` 或
+  `ui_prefix=None` 关闭）；旧的 `/runs` 控制面路由、`App.router()`、`build_router` / `build_app_router` /
+  `build_ui_router` 与 legacy 控制台模式已删除。控制台升级为运行 / 流程 / 运行图三页签，只调用 `/api/v1`，
+  使用 `GET /api/v1/flows/{flow}` 计划接口、启动表单、state 注入表单、Stage/Job 两级 SVG 节点图与可配轮询
+  周期；不新增引擎控制语义。
+- **移除 `@stage` 与可调用对象直传 Stage/后继**：Stage 统一用 `Stage` 子类（推荐）或 `Stage(jobs=...)`
+  显式构造；`Flow(entry=...)`、`next_stages`、`parallel(...)` 只接受 `Stage` 实例或子类，普通函数、可调用
+  对象或 `Job` 直接传入会抛 `FlowConfigError`。`FunctionStage`、`stage` 装饰器与顶层导出已删除；`@job`
+  与 `Stage(jobs=...)` 保留用于组合/动态拼装。现有 `@stage` 函数改写为 `Stage(jobs=(job,), name=...)`
+  或 `Stage` 子类，删除 `from crawlflow import stage`，`Flow(entry=fn)` 改为传入 Stage 实例/子类。
+
+- **执行后端声明收敛（破坏性）**：移除 `Stage(executor=...)`、`Job(executor=...)` 与 `@job(executor=...)`；
+  整段入口 Stage 进程隔离改用 `Flow(name=..., entry=..., entry_executor="process")`（只作用于入口 Stage，
+  不继承给后继）；多段或分支进程隔离用 `next_stages = parallel(..., executor="process")`；单 Job 进程
+  隔离用 `jobs = (parallel(Job(...), executor="process"),)`。`parallel` 的 `executor` 默认 `thread`；
+  process 环境内禁止嵌套 process 组（构建期 `FlowConfigError`）。计划接口顶层新增
+  `entry_executor`，Stage 与 Job 步骤不再输出 `executor`，组步骤输出组 `executor`。
+
+- **分层资源作用域**：`run` / `task` / `app` 三级作用域，`ctx.acquire(..., scope=)`、`App.resources`；
+  Job 每次尝试的 `task` 作用域在 attempt 结束时强制清理。
+- **ResourceRef / Resolver 与租约**：`ResourceRef`、`register_resolver` / `unregister_resolver`、
+  `ctx.resolve(ref, scope=, lease=)`、`ResourceError` / `ResourceStaleError` / `ResourceLeaseError`、
+  `ResourceLease` 及 `StateStore` 的 5 个资源租约方法。租约簿记在同一 `StateStore` 内提供独占与自动续租，
+  跨主机分布式锁与业务资源生命周期仍由宿主承担。
+- **App 生命周期与维护任务**：`App.close(timeout=)` 按序取消活跃 Run、等待线程、排空执行器并释放作用域，
+  `App.add_maintenance(...)` 注册单进程周期维护任务。详见 [资源与生命周期](resources.md)。
 
 ### 验证
 
@@ -209,16 +265,21 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 
 ### 新增能力速查
 
-- **执行后端**：`Stage(executor="process")` / `Job(executor="process")`；`Executor(process_workers=,
-  max_tasks_per_child=, cancel_grace=)`。process 定义必须可按模块路径导入还原（无 lambda/闭包/局部定义），
-  process Stage 内禁止显式 process Job；`ctx.runtime` 局部。（**0.7 已移除** `ctx.spawn`/`ctx.join` 与
-  `SubRunError`：不再有子 Run；process 内仍只保留局部 runtime 与嵌套 process Job 限制。）
+- **执行后端**：`Flow(entry_executor="process")` 让入口 Stage 整段在 spawn 子进程执行（只作用于入口 Stage），
+  `parallel(..., executor="thread"|"process", max_workers=N)` 让组拥有自己的线程池或进程池（容量 `N`，`executor`
+  默认 `thread`）；`Stage` / `Job` 自身不再接受 `executor`。`Executor(process_workers=, max_tasks_per_child=,
+  cancel_grace=)` 中 `process_workers` 管理入口 process Stage 的全局进程池，组池沿用 `max_tasks_per_child` 与
+  `cancel_grace`。process 定义必须可按模块路径导入还原（无 lambda/闭包/局部定义）；process 环境内禁止嵌套
+  process 组；`ctx.runtime` 局部。（**0.7 已移除** `ctx.spawn`/`ctx.join` 与 `SubRunError`：不再有子 Run；
+  process 内仍只保留局部 runtime 与嵌套 process 限制。）
 - **上下文 API**：`ctx.acquire(..., dispose=)`、`ctx.on_cleanup(fn)`、`ctx.wait(name, timeout=)`、
   `ctx.emit(name, data=None)`。
 - **控制面**：
-  - `ControlPlane.runs(labels=...)`；`runs` 摘要增加 `labels`/`priority`，`run` 详情增加 `waits`。
-  - `ControlPlane.signal(run_id=, name=, payload=None)`；HTTP `POST /runs/{id}/signals/{name}`。
-  - `GET /runs?label=key:value`（可重复、全部匹配、非法 400）；`POST /runs` 支持 `labels`/`priority`/`delay`。
+  - `ControlPlane.runs_page(labels=...)`；`runs` 摘要增加 `labels`/`priority`，`run` 详情增加 `waits`。
+  - `ControlPlane.signal_receipt(run_id=, name=, payload=None)`；REST 入口
+    `POST /api/v1/runs/{id}/signals/{name}`。
+  - `GET /api/v1/runs?label=key:value`（可重复、全部匹配、非法 400）；`POST /api/v1/runs` 支持
+    `labels`/`priority`/`delay`。
   - `cancel` 允许 `queued`/`running`/`waiting`/`paused`；`pause` 仍只允许 `running`；
     `signal` 终态 409、负载不可序列化 400。
 - **App**：`max_active_runs`、`label_limits`、`log_context`；`start(..., labels=, priority=, delay=)`；
@@ -245,7 +306,7 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
   `RunInterrupted`；崩溃转 `ProcessExecutionError`；`pause` 仅协作标志，不设宽限强杀。
   （**0.7 变化**：Stage 级 timeout 已移除，只有 Job 级 `timeout`；行为细节见 0.7 部署文档。）
 - **单机边界不变**：准入、延迟指令、进程池与 SQLite 事务仅保证单机多进程；Flow 多版本、outbox、Artifact、
-  跨 Run 资源租约、控制面鉴权仍由宿主/部署层承担。
+  控制面鉴权与跨主机分布式协调/资源调度仍由宿主/部署层承担。
 
 ### 验证
 
@@ -285,7 +346,7 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 | --- | --- |
 | 类内 Job | 在 `Stage` 子类体内用 `@job` 定义第一个参数为 `self` 的方法，实例化时绑定 |
 | Job 计划简写 | 序列步骤用元组；整段并行组可直接写 `parallel(...)` |
-| 生命周期钩子 | `Flow(hooks=)`、`Stage(hooks=)` / 类属性、`Job(hooks=)` / `@job(hooks=)` / `@stage(hooks=)` |
+| 生命周期钩子 | `Flow(hooks=)`、`Stage(hooks=)` / 类属性、`Job(hooks=)` / `@job(hooks=)` |
 | `Hooks` API | `on_start` / `on_end` / `on_error` 支持多监听器（装饰器叠加或构造传序列）；`remove(kind, fn)` / `clear(kind=None)`；运行期可增删，不冻结 |
 | `Context` 字段 | 新增 `ctx.job`（Stage 级钩子为 `None`）与 `ctx.job_attempt`（Stage 级为 `0`） |
 | 新导出 | `Hooks` |
@@ -328,7 +389,7 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 
 | 0.3 | 0.4 | 处理 |
 | --- | --- | --- |
-| 子类重写 `Stage.run` | 声明类属性 `jobs`（Job 序列） | 把 `run` 的函数体包成 `Job(fn)` 放进 `jobs`；单步骤可直接用 `@stage` |
+| 子类重写 `Stage.run` | 声明类属性 `jobs`（Job 序列） | 把 `run` 的函数体包成 `Job(fn)` 或类内 `@job` 方法放进 `jobs` |
 | Stage 直接返回下一个 Stage 名 | **Job** 返回 Stage 名触发环回（**0.7 已移除**环回与 `ContractError`） | 返回值语义移到 Job；一次尝试多个名字或未知名抛 `ContractError` |
 | Stage 是唯一执行单元 | `Job` 拥有 `required` / `retry` / `timeout`（**0.7**：`required` 由 `on_error="abort"` / `"skip"` 取代，`retry`/`timeout` 保留） | 需要的失败隔离放到 Job 级 |
 | 失败即整段重跑 | 默认 `retry_unfinished=True` 跳过已成功 Job（**0.7 已移除 `retry_unfinished`**；默认 Job 级续跑保留，整段重跑用 `retry(mode="all")`） | 要旧行为设 `retry_unfinished=False` 或 `retry(..., mode="all")` |
@@ -338,8 +399,10 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 
 ### 语义要点
 
-- 串行步骤按声明顺序执行；`parallel(...)` 组内并发数 = `min(max_workers, 待运行 Job 数)`，
-  `max_workers` 默认 `None`（组内全部同时启动），写 `1` 时组内串行。
+- 串行步骤按声明顺序执行；`parallel(...)` 组拥有自己的线程池或进程池，池容量为 `max_workers`，组内并发数 =
+  `min(max_workers, 待运行 Job 数)`；`max_workers` 默认 `None`（容量等于待运行 Job 数，全部同时启动），
+  写 `1` 时组内串行（process 组仍为单进程池）。（**0.7 后续**：executor 声明收敛到 `Flow` / `parallel`，
+  不再有 Stage/Job 后端同构要求。）
 - 同一并行组两个 Job 写同一 `state` 键 → `ContractError`，Stage 失败且不重试；串行步骤之间允许覆盖。
   （**0.7 已删除 `ContractError`**：并行写同一键按提交顺序合并，last-writer-wins。）
 - 必需 Job 失败：当前组跑完、后续组不启动；`required=False` 的失败只记录，Stage 继续。
@@ -430,7 +493,7 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 - **Python 3.8 → 3.10+**：用项目 venv（`.venv/Scripts/python.exe`，3.10.11）；`|` 联合类型、`match`、
   `from __future__ import annotations` 等需按 3.10 语法书写。
 - **动态条目用独立 Run 或 Stage 内 Job 计划**：server1 里按列表循环的采集，改为调用方按数据创建多个独立
-  Run（`App.start` 或控制面 `POST /runs`），或把条目变成 Stage 内的多个 Job / `parallel(...)` 组；0.7 不再有
+  Run（`App.start` 或控制面 `POST /api/v1/runs`），或把条目变成 Stage 内的多个 Job / `parallel(...)` 组；0.7 不再有
   子 Run。
 - **限速是进程内**：`Coordinator` 只在单个执行器进程内计数。多进程部署时，税局侧的真实全局限速要靠
   网关/上游或单进程集中执行来保证。
@@ -440,8 +503,8 @@ monkey-patch，要么把 Flow 放到未受 patch 的事件循环影响的独立�
 
 ### 建议落地顺序
 
-1. 先把一个税种的最小链路（登录 → 抓取 → 落库）做成一个 Flow，用 `InMemoryStateStore` 跑通。
+1. 先把一个税种的最小链路（登录 → 抓取 → 落库）做成一个 Flow，用 `InMemoryStateStore` 验证通过。
 2. 换成 `SQLiteStateStore`，验证暂停/注入/续跑。
-3. 把发票等按条目采集改成多个独立 Run（`App.start` 或 `POST /runs`），在同一 App 内配 `Policy` 限速；
+3. 把发票等按条目采集改成多个独立 Run（`App.start` 或 `POST /api/v1/runs`），在同一 App 内配 `Policy` 限速；
    单 Run 内固定条目可用 Stage 的 `parallel(...)` 作业组。
-4. 接入 `App` + 控制面，用 `POST /runs` 触发、事件游标观测。
+4. 接入 `App` + 控制面，用 `POST /api/v1/runs` 触发、事件游标观测。

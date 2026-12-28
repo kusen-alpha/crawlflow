@@ -1,4 +1,4 @@
-# 参考概览
+# 参考
 
 本手册按“稳定接口”和“运行语义”分开：
 
@@ -11,90 +11,106 @@
 ## 公开入口
 
 0.7 的四层模型是 **App → Flow → Stage → Job**：Flow 从入口执行 `next_stages` 后继计划（元组串行、
-`parallel` 并行），Stage 按 Job 计划（串行步骤 + `parallel` 组）执行，Job 是真实执行单元。顶层导出内核与
-门面类型；宿主装配件（`EventHooks`、`FlowRegistry`）与 worker 循环在子模块。
+`parallel` 并行），Stage 按 Job 计划（串行步骤 + `parallel` 组）执行，Job 是真实执行单元。资源侧提供
+`run` / `task` / `app` 三级作用域、`ResourceRef` + resolver 协议与持久化资源租约，以及 `App` 生命周期与
+单进程维护任务（见 [资源与生命周期](../guides/resources.md)）。顶层导出内核与门面类型；宿主装配件
+（`EventHooks`、`FlowRegistry`）与 worker 循环在子模块。
 
 ```python
 from crawlflow import (
+    # 宿主装配与执行
     App,
-    Codec,
-    Command,
-    CommandError,
-    CommandKind,
-    CommandStatus,
-    ConflictError,
-    Context,
-    ControlError,
     ControlPlane,
-    Coordinator,
-    Backend,
-    CrawlflowError,
     Engine,
-    EventType,
     Executor,
     Flow,
-    FlowConfigError,
-    FunctionStage,
+    # 流程定义
+    Backend,
+    Coordinator,
     Hooks,
-    InMemoryStateStore,
     Job,
     JobGroup,
-    JobSnapshot,
-    JsonCodec,
-    LogContextFilter,
-    NotFoundError,
     OnError,
     Policy,
-    ProcessExecutionError,
     RetryPolicy,
+    Stage,
+    StageGroup,
+    as_stage,
+    job,
+    parallel,
+    # 上下文与资源
+    Context,
+    ResourceRef,
+    ResourceScope,
+    register_resolver,
+    unregister_resolver,
+    # 状态、存储与事件
+    Codec,
+    Command,
+    CommandKind,
+    CommandStatus,
+    EventType,
+    InMemoryStateStore,
+    JobSnapshot,
+    JsonCodec,
+    ResourceLease,
     RunEvent,
-    RunExistsError,
-    RunInterrupted,
-    RunLockedError,
-    RunNotFoundError,
     RunSnapshot,
     RunStatus,
     RunSummary,
     SQLiteStateStore,
     SignalRecord,
-    SnapshotConflictError,
-    Stage,
-    StageGroup,
     StageSnapshot,
     StageStatus,
-    StageTimeoutError,
-    StateSerializationError,
     StateStore,
     WaitRecord,
+    # 错误
+    CommandError,
+    ConflictError,
+    ControlError,
+    CrawlflowError,
+    FlowConfigError,
+    NotFoundError,
+    ProcessExecutionError,
+    ResourceError,
+    ResourceLeaseError,
+    ResourceStaleError,
+    RunExistsError,
+    RunInterrupted,
+    RunLockedError,
+    RunNotFoundError,
+    SnapshotConflictError,
+    StageTimeoutError,
+    StateSerializationError,
     WaitTimeoutError,
-    as_stage,
+    # 日志上下文
+    LogContextFilter,
     current_log_context,
     install_log_context_filter,
     log_context,
-    job,
-    parallel,
-    stage,
 )
 ```
 
 日常最小组合是：
 
 ```python
-from crawlflow import Context, Flow, Stage, job, parallel
+from crawlflow import Context, Flow, ResourceRef, Stage, job, parallel, register_resolver
 ```
 
 子模块导入（宿主组件与适配器）：
 
 ```python
-from crawlflow.control.fastapi import build_app_router, build_router, build_ui_router
+from crawlflow.control.rest import build_api_router, install_error_handlers
 from crawlflow.hooks import EventHooks
 from crawlflow.registry import FlowRegistry
+from crawlflow.resources import coerce_ref, release_resource, resolve_resource
 from crawlflow.worker import claim_and_run, execute_pending_command, run_worker
 ```
 
-> `EventHooks`、`FlowRegistry`、`run_worker`/`claim_and_run`/`execute_pending_command`
-> 不在一级命名空间，必须从上述子模块导入。`crawlflow.hooks`、`crawlflow.registry`、
-> `crawlflow.worker` 只承载组件，不定义异常类型。
+> `EventHooks`、`FlowRegistry`、`run_worker`/`claim_and_run`/`execute_pending_command`、`coerce_ref`、
+> `resolve_resource`/`release_resource` 不在一级命名空间。`crawlflow.hooks`、`crawlflow.registry`、
+> `crawlflow.worker` 只承载组件，不定义异常类型；`crawlflow.resources` 另提供 resolver 辅助函数与
+> `LeaseKeeper`。
 >
 > 注意区分：顶层 `Hooks` 是 Flow / Stage / Job 的**生命周期回调**（`on_start` / `on_end` / `on_error`）；
 > `EventHooks` 是存储事件时间线的监听器包装器，二者职责不同。

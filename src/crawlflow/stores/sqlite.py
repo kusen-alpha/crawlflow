@@ -15,6 +15,7 @@ from ..errors import (
     CommandError,
     RunExistsError,
     RunNotFoundError,
+    SignalConflictError,
     SnapshotConflictError,
     StateSerializationError,
 )
@@ -23,8 +24,12 @@ from ..state import (
     Command,
     CommandKind,
     CommandStatus,
+    EventPosition,
+    EventType,
     JsonCodec,
+    ResourceLease,
     RunEvent,
+    RunQuery,
     RunSnapshot,
     RunStatus,
     RunSummary,
@@ -33,6 +38,7 @@ from ..state import (
     event_from_dict,
     job_to_dict,
     stage_from_dict,
+    validate_resource_call,
     waits_from_list,
     waits_to_list,
 )
@@ -100,9 +106,18 @@ CREATE TABLE IF NOT EXISTS run_signals (
     status TEXT NOT NULL DEFAULT 'pending',
     acked_at REAL
 );
+CREATE TABLE IF NOT EXISTS resource_leases (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    acquired_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (kind, id)
+);
 CREATE INDEX IF NOT EXISTS idx_commands_status ON commands (status, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_signals_run ON run_signals (run_id, name, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_resource_leases_expires ON resource_leases (expires_at);
 """
 
 _COMMAND_COLUMNS = (
@@ -397,16 +412,74 @@ class SQLiteStateStore:
         run_id: str,
         after_seq: int | None = None,
         limit: int | None = None,
+        before_seq: int | None = None,
+        tail: bool = False,
     ) -> list[RunEvent]:
-        threshold = after_seq if after_seq is not None else 0
-        query = (
-            "SELECT run_id, seq, type, at, stage, data FROM events "
-            "WHERE run_id = ? AND seq > ? ORDER BY seq"
-        )
-        params: list[Any] = [run_id, threshold]
+        columns = "SELECT run_id, seq, type, at, stage, data FROM events"
+        reverse = False
+        if tail:
+            query = f"{columns} WHERE run_id = ? ORDER BY seq DESC"
+            params: list[Any] = [run_id]
+            reverse = True
+        elif before_seq is not None:
+            query = f"{columns} WHERE run_id = ? AND seq < ? ORDER BY seq DESC"
+            params = [run_id, before_seq]
+            reverse = True
+        else:
+            threshold = after_seq if after_seq is not None else 0
+            query = f"{columns} WHERE run_id = ? AND seq > ? ORDER BY seq"
+            params = [run_id, threshold]
         if limit is not None:
             query += " LIMIT ?"
             params.append(limit)
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        if reverse:
+            rows.reverse()
+        return [
+            event_from_dict(
+                {
+                    "run_id": row[0],
+                    "seq": row[1],
+                    "type": row[2],
+                    "at": row[3],
+                    "stage": row[4],
+                    "data": json.loads(row[5]),
+                }
+            )
+            for row in rows
+        ]
+
+    def all_events(
+        self,
+        *,
+        after: EventPosition | None = None,
+        run_id: str | None = None,
+        types: Sequence[EventType] | None = None,
+        limit: int = 50,
+    ) -> list[RunEvent]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if types is not None:
+            type_values = [item.value for item in types]
+            if not type_values:
+                return []
+            placeholders = ", ".join("?" for _ in type_values)
+            clauses.append(f"type IN ({placeholders})")
+            params.extend(type_values)
+        if after is not None:
+            clauses.append("(at, run_id, seq) > (?, ?, ?)")
+            params.extend([after.at, after.run_id, after.seq])
+        query = (
+            "SELECT run_id, seq, type, at, stage, data FROM events"
+        )
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY at, run_id, seq LIMIT ?"
+        params.append(limit)
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
         return [
@@ -450,6 +523,61 @@ class SQLiteStateStore:
             if len(results) >= limit:
                 break
         return results
+
+    def query_runs(self, *, query: RunQuery) -> list[RunSummary]:
+        clauses, params = _run_query_where(query)
+        if query.after is not None:
+            column = _RUN_SORT_COLUMNS[query.sort_by]
+            comparison = "<" if query.descending else ">"
+            clauses.append(
+                f"({column} {comparison} ? OR ({column} = ? AND run_id > ?))"
+            )
+            params.extend([query.after[0], query.after[0], query.after[1]])
+        sql = (
+            "SELECT run_id, flow_name, status, created_at, updated_at, error, "
+            "labels, priority FROM runs"
+        )
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        direction = "DESC" if query.descending else "ASC"
+        sql += f" ORDER BY {_RUN_SORT_COLUMNS[query.sort_by]} {direction}, run_id ASC"
+        sql += " LIMIT ?"
+        params.append(query.limit)
+        with self._connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return [_summary_from_row(row) for row in rows]
+
+    def count_runs(self, *, query: RunQuery) -> int:
+        clauses, params = _run_query_where(query)
+        sql = "SELECT COUNT(*) FROM runs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        with self._connect() as connection:
+            row = connection.execute(sql, params).fetchone()
+        return int(row[0])
+
+    def run_counts(self, *, query: RunQuery) -> dict[str, dict[str, int]]:
+        clauses, params = _run_query_where(query)
+        sql = "SELECT flow_name, status, COUNT(*) FROM runs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " GROUP BY flow_name, status"
+        with self._connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        counts: dict[str, dict[str, int]] = {}
+        for flow_name, status, count in rows:
+            counts.setdefault(flow_name, {})[status] = int(count)
+        return counts
+
+    def last_event_position(self) -> EventPosition | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT at, run_id, seq FROM events "
+                "ORDER BY at DESC, run_id DESC, seq DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return EventPosition(at=row[0], run_id=row[1], seq=row[2])
 
     def enqueue_command(
         self,
@@ -553,6 +681,44 @@ class SQLiteStateStore:
             ).fetchone()
         return row is not None
 
+    def commands(
+        self, *, run_id: str | None = None, limit: int = 100
+    ) -> list[Command]:
+        query = "SELECT " + _COMMAND_COLUMNS + " FROM commands"
+        params: list[Any] = []
+        if run_id is not None:
+            query += " WHERE run_id = ?"
+            params.append(run_id)
+        query += " ORDER BY created_at DESC, id ASC LIMIT ?"
+        params.append(limit)
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        return [_command_from_row(row) for row in rows]
+
+    def delete_run(self, *, run_id: str, expected_version: int | None = None) -> None:
+        with self._lock, self._transaction() as connection:
+            row = connection.execute(
+                "SELECT version FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise RunNotFoundError(f"run {run_id!r} not found")
+            if expected_version is not None and row[0] != expected_version:
+                raise SnapshotConflictError(
+                    f"run {run_id!r} was modified concurrently "
+                    f"(expected version {expected_version}, found {row[0]})"
+                )
+            for table in (
+                "run_stages",
+                "events",
+                "commands",
+                "run_signals",
+                "run_leases",
+            ):
+                connection.execute(
+                    f"DELETE FROM {table} WHERE run_id = ?", (run_id,)
+                )
+            connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+
     def try_admit_run(
         self,
         *,
@@ -589,7 +755,14 @@ class SQLiteStateStore:
             )
             return cursor.rowcount > 0
 
-    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord:
+    def add_signal(
+        self,
+        *,
+        run_id: str,
+        name: str,
+        payload: Any = None,
+        signal_id: str | None = None,
+    ) -> tuple[SignalRecord, bool]:
         try:
             payload_json = self._codec.dumps(payload)
         except (TypeError, ValueError) as error:
@@ -600,9 +773,35 @@ class SQLiteStateStore:
             ).fetchone()
             if exists is None:
                 raise RunNotFoundError(f"run {run_id!r} not found")
+            record_id = signal_id if signal_id is not None else uuid.uuid4().hex
+            if signal_id is not None:
+                row = connection.execute(
+                    "SELECT id, run_id, name, payload, created_at, status, acked_at "
+                    "FROM run_signals WHERE id = ?",
+                    (record_id,),
+                ).fetchone()
+                if row is not None:
+                    existing = SignalRecord(
+                        id=row[0],
+                        run_id=row[1],
+                        name=row[2],
+                        payload=self._codec.loads(row[3]),
+                        created_at=row[4],
+                        status=row[5],
+                        acked_at=row[6],
+                    )
+                    if (
+                        existing.run_id != run_id
+                        or existing.name != name
+                        or existing.payload != payload
+                    ):
+                        raise SignalConflictError(
+                            f"signal id {record_id!r} was already used with a different request"
+                        )
+                    return existing, False
             created = self._clock()
             record = SignalRecord(
-                id=uuid.uuid4().hex,
+                id=record_id,
                 run_id=run_id,
                 name=name,
                 payload=payload,
@@ -613,7 +812,26 @@ class SQLiteStateStore:
                 "VALUES (?, ?, ?, ?, ?, 'pending', NULL)",
                 (record.id, run_id, name, payload_json, created),
             )
-            return record
+            return record, True
+
+    def signal_record(self, *, signal_id: str) -> SignalRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, run_id, name, payload, created_at, status, acked_at "
+                "FROM run_signals WHERE id = ?",
+                (signal_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return SignalRecord(
+            id=row[0],
+            run_id=row[1],
+            name=row[2],
+            payload=self._codec.loads(row[3]),
+            created_at=row[4],
+            status=row[5],
+            acked_at=row[6],
+        )
 
     def pending_signals(
         self, *, run_id: str, name: str | None = None
@@ -715,6 +933,91 @@ class SQLiteStateStore:
             ).fetchone()
         return row[0] if row is not None else None
 
+    def claim_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool:
+        validate_resource_call(kind=kind, id=id, owner=owner, lease=lease)
+        now = self._clock()
+        with self._lock, self._transaction() as connection:
+            cursor = connection.execute(
+                "INSERT INTO resource_leases (kind, id, owner, acquired_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, id) DO UPDATE SET "
+                "owner = excluded.owner, "
+                "acquired_at = CASE WHEN resource_leases.owner = excluded.owner "
+                "THEN resource_leases.acquired_at ELSE excluded.acquired_at END, "
+                "expires_at = excluded.expires_at "
+                "WHERE resource_leases.expires_at <= ? OR resource_leases.owner = ?",
+                (kind, id, owner, now, now + lease, now, owner),
+            )
+            return cursor.rowcount > 0
+
+    def renew_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool:
+        validate_resource_call(kind=kind, id=id, owner=owner, lease=lease)
+        with self._lock, self._transaction() as connection:
+            cursor = connection.execute(
+                "UPDATE resource_leases SET expires_at = ? "
+                "WHERE kind = ? AND id = ? AND owner = ?",
+                (self._clock() + lease, kind, id, owner),
+            )
+            return cursor.rowcount > 0
+
+    def release_resource(self, *, kind: str, id: str, owner: str) -> None:
+        validate_resource_call(kind=kind, id=id, owner=owner)
+        with self._lock, self._transaction() as connection:
+            connection.execute(
+                "DELETE FROM resource_leases "
+                "WHERE kind = ? AND id = ? AND owner = ?",
+                (kind, id, owner),
+            )
+
+    def resource_lease(self, *, kind: str, id: str) -> ResourceLease | None:
+        validate_resource_call(kind=kind, id=id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT kind, id, owner, acquired_at, expires_at "
+                "FROM resource_leases WHERE kind = ? AND id = ?",
+                (kind, id),
+            ).fetchone()
+        if row is None:
+            return None
+        return ResourceLease(
+            kind=row[0],
+            id=row[1],
+            owner=row[2],
+            acquired_at=row[3],
+            expires_at=row[4],
+        )
+
+    def resources(
+        self, *, kind: str | None = None, limit: int = 50
+    ) -> list[ResourceLease]:
+        query = (
+            "SELECT kind, id, owner, acquired_at, expires_at "
+            "FROM resource_leases"
+        )
+        params: tuple[Any, ...]
+        if kind is None:
+            params = (limit,)
+        else:
+            query += " WHERE kind = ?"
+            params = (kind, limit)
+        query += " ORDER BY expires_at, kind, id LIMIT ?"
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        return [
+            ResourceLease(
+                kind=row[0],
+                id=row[1],
+                owner=row[2],
+                acquired_at=row[3],
+                expires_at=row[4],
+            )
+            for row in rows
+        ]
+
     def _stage_row(self, stage: StageSnapshot) -> tuple[Any, ...]:
         jobs = json.dumps(
             {name: job_to_dict(job) for name, job in stage.jobs.items()},
@@ -736,6 +1039,67 @@ class SQLiteStateStore:
             jobs,
             partial,
         )
+
+
+_RUN_SORT_COLUMNS = {
+    "updated_at": "updated_at",
+    "created_at": "created_at",
+    "priority": "priority",
+}
+
+
+def _run_query_where(query: RunQuery) -> tuple[list[str], list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if query.statuses:
+        placeholders = ", ".join("?" for _ in query.statuses)
+        clauses.append(f"status IN ({placeholders})")
+        params.extend(item.value for item in query.statuses)
+    if query.flow_name is not None:
+        clauses.append("flow_name = ?")
+        params.append(query.flow_name)
+    for key, value in query.labels:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM json_each(runs.labels) "
+            "WHERE json_each.key = ? AND json_each.value = ?)"
+        )
+        params.extend([key, value])
+    if query.created_after is not None:
+        clauses.append("created_at >= ?")
+        params.append(query.created_after)
+    if query.created_before is not None:
+        clauses.append("created_at <= ?")
+        params.append(query.created_before)
+    if query.updated_after is not None:
+        clauses.append("updated_at >= ?")
+        params.append(query.updated_after)
+    if query.updated_before is not None:
+        clauses.append("updated_at <= ?")
+        params.append(query.updated_before)
+    if query.q:
+        label_text = (
+            "COALESCE(labels, '') || ' ' || "
+            "COALESCE((SELECT group_concat(key || '=' || value, ' ') "
+            "FROM json_each(runs.labels)), '') || ' ' || "
+            "COALESCE((SELECT group_concat(key || ':' || value, ' ') "
+            "FROM json_each(runs.labels)), '')"
+        )
+        if query.q_field == "run_id":
+            haystack = "COALESCE(run_id, '')"
+        elif query.q_field == "flow":
+            haystack = "COALESCE(flow_name, '')"
+        elif query.q_field == "label":
+            haystack = label_text
+        else:
+            haystack = (
+                "COALESCE(run_id, '') || ' ' || COALESCE(flow_name, '') || ' ' || "
+                "COALESCE(status, '') || ' ' || COALESCE(error, '') || ' ' || "
+                + label_text
+            )
+        for token in query.q.casefold().split():
+            clauses.append(f"instr(lower({haystack}), ?) > 0")
+            params.append(token)
+    return clauses, params
 
 
 def _summary_from_row(row: Any) -> RunSummary:

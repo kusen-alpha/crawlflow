@@ -16,6 +16,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -26,6 +27,8 @@ from .coordinator import Permit, Policy
 from .errors import (
     CrawlflowError,
     ProcessExecutionError,
+    ResourceError,
+    ResourceLeaseError,
     RunExistsError,
     RunInterrupted,
     RunLockedError,
@@ -36,14 +39,31 @@ from .errors import (
     WaitTimeoutError,
 )
 from .executor import Executor
-from .flow import Flow, StagePlanNode
+from .flow import Flow
 from .log_context import (
     _reset_context,
     _set_context,
     current_log_context,
 )
-from .process_backend import ProcessRequest, _ChildFlow  # noqa: F401
-from .stage import Backend, Hooks, Job, JobGroup, JobStep, OnError, Stage, StageGroup
+from .plan import group_stage_names
+from .process_backend import ProcessPool, ProcessRequest, _ChildFlow  # noqa: F401
+from .resources import (
+    LeaseKeeper,
+    ResourceRef,
+    ResourceScope,
+    release_resource,
+    resolve_resource,
+)
+from .stage import (
+    Backend,
+    Hooks,
+    Job,
+    JobGroup,
+    JobStep,
+    OnError,
+    Stage,
+    StageGroup,
+)
 from .state import (
     CommandKind,
     EventType,
@@ -74,59 +94,21 @@ _HALTED = frozenset({RunStatus.PAUSED, RunStatus.CANCELLED})
 _REMOVED = object()
 
 
-class _RuntimeScope:
-    """Runtime values plus LIFO cleanup callbacks for one execution scope."""
+_RuntimeScope = ResourceScope
 
-    def __init__(self) -> None:
-        self.values: dict[str, Any] = {}
-        self._lock = threading.Lock()
-        self._key_locks: dict[str, threading.Lock] = {}
-        self._cleanups: list[tuple[str | None, Callable[[], Any]]] = []
-        self._closed = False
 
-    def acquire(
-        self,
-        key: str,
-        factory: Callable[[], Any],
-        dispose: Callable[[Any], Any] | None = None,
-    ) -> Any:
-        with self._lock:
-            key_lock = self._key_locks.setdefault(key, threading.Lock())
-        with key_lock:
-            with self._lock:
-                if key in self.values:
-                    return self.values[key]
-            value = factory()
-            with self._lock:
-                self.values[key] = value
-                if dispose is not None:
-                    self._cleanups.append((key, partial(dispose, value)))
-            return value
+@dataclass
+class _GroupPool:
+    backend: Backend
+    thread_pool: ThreadPoolExecutor
+    process_pool: ProcessPool | None = None
 
-    def on_cleanup(self, fn: Callable[[], Any]) -> None:
-        with self._lock:
-            if self._closed:
-                fn()
-                return
-            self._cleanups.append((None, fn))
-
-    def close(self) -> list[tuple[str | None, str]]:
-        with self._lock:
-            if self._closed:
-                return []
-            self._closed = True
-            cleanups = list(self._cleanups)
-            self._cleanups.clear()
-        failures: list[tuple[str | None, str]] = []
-        for key, fn in reversed(cleanups):
-            try:
-                fn()
-            except Exception as error:  # noqa: BLE001 - cleanup is best effort
-                failures.append((key, f"{type(error).__name__}: {error}"))
-                logger.exception("cleanup callback failed for key %r", key)
-        with self._lock:
-            self.values.clear()
-        return failures
+    def shutdown(self) -> None:
+        # May be called from one of the pool's own worker threads while a task
+        # advances the run, so never join worker threads here.
+        self.thread_pool.shutdown(wait=False)
+        if self.process_pool is not None:
+            self.process_pool.shutdown(wait=True)
 
 
 @dataclass
@@ -134,6 +116,7 @@ class _RunState:
     lock: threading.RLock
     running: dict[str, object]
     scope: _RuntimeScope
+    pools: dict[int, _GroupPool] = field(default_factory=dict)
 
 
 @dataclass
@@ -174,7 +157,7 @@ class _JobFailure(Exception):
 def _resume_summary(name: str, previous: JobSnapshot | None) -> JobSnapshot:
     if previous is None:
         return JobSnapshot(name=name)
-    if previous.status is StageStatus.SUCCEEDED:
+    if previous.status in (StageStatus.SUCCEEDED, StageStatus.FAILED):
         return copy.deepcopy(previous)
     return JobSnapshot(
         name=name,
@@ -228,21 +211,6 @@ def _fresh_stage(stage: Stage[Any]) -> StageSnapshot:
     )
 
 
-def _group_stage_names(group: StageGroup) -> list[str]:
-    names: list[str] = []
-
-    def walk(nodes: tuple[StagePlanNode, ...]) -> None:
-        for node in nodes:
-            if isinstance(node, StageGroup):
-                walk(node.items)
-            else:
-                names.append(node.stage.name)
-                walk(node.then)
-
-    walk(group.items)
-    return names
-
-
 class Engine(Generic[S]):
     def __init__(
         self,
@@ -254,11 +222,14 @@ class Engine(Generic[S]):
         clock: Callable[[], float] | None = None,
         run_lease: float | None = 30.0,
         defer_retries: bool = False,
+        app_scope: ResourceScope | None = None,
     ) -> None:
         if run_lease is not None and run_lease <= 0:
             raise ValueError("run_lease must be > 0 or None")
         self._flow = flow
         self._store = store
+        self._app_scope = app_scope
+        self._lease_keeper = LeaseKeeper(store=store)
         self._executor = executor if executor is not None else Executor()
         self._owns_executor = executor is None
         self._sleep = sleep if sleep is not None else time.sleep
@@ -285,16 +256,27 @@ class Engine(Generic[S]):
     def executor(self) -> Executor:
         return self._executor
 
+    @property
+    def app_scope(self) -> ResourceScope | None:
+        return self._app_scope
+
     def close(self) -> None:
         """Finish in-flight stages, release the pool and close all run scopes."""
         if self._owns_executor:
             self._executor.shutdown(wait=True)
         with self._states_lock:
+            states = list(self._states.values())
             self._states.clear()
+        for state in states:
+            pools = list(state.pools.values())
+            state.pools.clear()
+            for pool in pools:
+                pool.shutdown()
         with self._scopes_lock:
             run_ids = list(self._scopes)
         for run_id in run_ids:
             self.close_run_scope(run_id)
+        self._lease_keeper.close()
 
     def _scope_for(self, run_id: str) -> _RuntimeScope:
         with self._scopes_lock:
@@ -322,6 +304,98 @@ class Engine(Generic[S]):
                 )
             except Exception:  # noqa: BLE001 - cleanup reporting is best effort
                 logger.exception("could not record cleanup failure for run %s", run_id)
+
+    def _close_task_scope(
+        self,
+        *,
+        run_id: str,
+        stage_name: str,
+        job_name: str,
+        scope: ResourceScope,
+    ) -> None:
+        for key, error in scope.close():
+            logger.error(
+                "cleanup failed for job %s/%s key %r: %s",
+                stage_name,
+                job_name,
+                key,
+                error,
+            )
+            try:
+                self._emit(
+                    run_id=run_id,
+                    type=EventType.CLEANUP_FAILED,
+                    stage=stage_name,
+                    data={"key": key, "error": error, "job": job_name},
+                )
+            except Exception:  # noqa: BLE001 - cleanup reporting is best effort
+                logger.exception(
+                    "could not record cleanup failure for job %s/%s",
+                    stage_name,
+                    job_name,
+                )
+
+    def _resolve_resource(
+        self,
+        *,
+        run_id: str,
+        ref: ResourceRef,
+        scope: ResourceScope,
+        lease: float | None,
+    ) -> Any:
+        if lease is not None:
+            if lease <= 0:
+                raise ValueError("lease must be > 0")
+            if not self._coordination_enabled:
+                raise ResourceError(
+                    "durable resource leases are not available in a process-backend child"
+                )
+        key = f"resource:{ref.kind}:{ref.id}"
+        holder: dict[str, tuple[str, float]] = {}
+
+        def factory() -> Any:
+            value = resolve_resource(ref)
+            if lease is None:
+                return value
+            owner = f"{self._owner_prefix}:{run_id}:{uuid.uuid4().hex[:12]}"
+            if not self._lease_keeper.claim(
+                kind=ref.kind, id=ref.id, owner=owner, lease=lease
+            ):
+                try:
+                    release_resource(ref, value)
+                except Exception:  # noqa: BLE001 - lease conflict wins
+                    logger.exception(
+                        "could not release unleased resource %s:%s",
+                        ref.kind,
+                        ref.id,
+                    )
+                raise ResourceLeaseError(
+                    f"resource {ref.kind}:{ref.id} is already leased by another owner"
+                )
+            holder["lease"] = (owner, lease)
+            return value
+
+        def dispose(value: Any) -> None:
+            errors: list[Exception] = []
+            held = holder.get("lease")
+            if held is not None:
+                owner, _ = held
+                try:
+                    self._lease_keeper.release(
+                        kind=ref.kind, id=ref.id, owner=owner
+                    )
+                except Exception as error:  # noqa: BLE001 - release the value too
+                    errors.append(error)
+            try:
+                release_resource(ref, value)
+            except Exception as error:  # noqa: BLE001 - collected below
+                errors.append(error)
+            if errors:
+                raise ResourceError(
+                    "; ".join(f"{type(error).__name__}: {error}" for error in errors)
+                )
+
+        return scope.acquire(key, factory, dispose)
 
     # ------------------------------------------------------------------ runs
 
@@ -526,9 +600,9 @@ class Engine(Generic[S]):
                     if not run_state.running:
                         self._finalize(run_id, snapshot, run_state)
                     return
-                ready = self._ready_stages(snapshot, run_state)
+                ready = self._flow.plan.ready(snapshot, run_state.running)
                 if ready:
-                    for pending in ready:
+                    for pending, _group in ready:
                         if self._stage_waiting(snapshot, pending, now):
                             def mark_waiting(current: RunSnapshot) -> None:
                                 if current.status is RunStatus.RUNNING:
@@ -556,61 +630,56 @@ class Engine(Generic[S]):
                                 )
                             self._settle(run_id, run_state)
                             return
-                    for pending in ready:
+                    for pending, group in ready:
                         token = object()
                         run_state.running[pending] = token
-                        self._executor.submit(
-                            partial(self._run_task, run_id, pending, token)
-                        )
+                        if group is None:
+                            self._executor.submit(
+                                partial(self._run_task, run_id, pending, token)
+                            )
+                        else:
+                            pool = self._stage_group_pool(run_state, group)
+                            pool.thread_pool.submit(
+                                partial(
+                                    self._run_task,
+                                    run_id,
+                                    pending,
+                                    token,
+                                    process_pool=pool.process_pool,
+                                )
+                            )
                     return
                 if run_state.running:
                     return
                 self._finalize(run_id, snapshot, run_state)
                 return
 
-    def _ready_stages(
-        self, snapshot: RunSnapshot, run_state: _RunState
-    ) -> list[str]:
-        """Stages whose predecessor plan is complete and that may start now."""
-        ready: list[str] = []
-
-        def walk_plan(nodes: tuple[StagePlanNode, ...], out: list[str]) -> bool:
-            return all(walk_node(node, out) for node in nodes)
-
-        def walk_node(node: StagePlanNode, out: list[str]) -> bool:
-            if isinstance(node, StageGroup):
-                return walk_group(node, out)
-            name = node.stage.name
-            record = snapshot.stages[name]
-            if record.status is StageStatus.SUCCEEDED:
-                return walk_plan(node.then, out)
-            if record.status is StageStatus.PENDING and name not in run_state.running:
-                out.append(name)
-            return False
-
-        def walk_group(group: StageGroup, out: list[str]) -> bool:
-            candidates: list[str] = []
-            complete = True
-            for member in group.items:
-                if not walk_node(member, candidates):
-                    complete = False
-            if complete:
-                return True
-            if group.max_workers is None:
-                out.extend(candidates)
-                return False
-            running = sum(
-                1
-                for name in _group_stage_names(group)
-                if snapshot.stages[name].status is StageStatus.RUNNING
-                or name in run_state.running
-            )
-            slots = max(0, group.max_workers - running)
-            out.extend(candidates[:slots])
-            return False
-
-        walk_plan(self._flow._plan, ready)
-        return ready
+    def _stage_group_pool(
+        self, run_state: _RunState, group: StageGroup
+    ) -> _GroupPool:
+        key = id(group)
+        pool = run_state.pools.get(key)
+        if pool is not None:
+            return pool
+        backend = group.executor
+        capacity = group.max_workers
+        if capacity is None:
+            capacity = max(1, len(group_stage_names(group)))
+        process_pool = (
+            self._executor.new_process_pool(capacity)
+            if backend == Backend.PROCESS
+            else None
+        )
+        pool = _GroupPool(
+            backend=backend,
+            thread_pool=ThreadPoolExecutor(
+                max_workers=capacity,
+                thread_name_prefix="crawlflow-stage-group",
+            ),
+            process_pool=process_pool,
+        )
+        run_state.pools[key] = pool
+        return pool
 
     def _stage_waiting(
         self, snapshot: RunSnapshot, stage_name: str, now: float
@@ -721,6 +790,10 @@ class Engine(Generic[S]):
             if self._states.get(run_id) is run_state:
                 del self._states[run_id]
         self._executor.forget(run_id)
+        pools = list(run_state.pools.values())
+        run_state.pools.clear()
+        for pool in pools:
+            pool.shutdown()
 
     def _wait_stopped(self, run_id: str) -> None:
         def poll() -> bool:
@@ -734,7 +807,14 @@ class Engine(Generic[S]):
 
     # ---------------------------------------------------------- stage runner
 
-    def _run_task(self, run_id: str, name: str, token: object) -> None:
+    def _run_task(
+        self,
+        run_id: str,
+        name: str,
+        token: object,
+        *,
+        process_pool: ProcessPool | None = None,
+    ) -> None:
         context_token = _set_context(
             {
                 **current_log_context(),
@@ -745,7 +825,7 @@ class Engine(Generic[S]):
             }
         )
         try:
-            self._execute_stage(run_id, name)
+            self._execute_stage(run_id, name, process_pool=process_pool)
         except Exception:
             logger.exception("stage task %s/%s crashed", run_id, name)
             try:
@@ -766,15 +846,25 @@ class Engine(Generic[S]):
             _reset_context(context_token)
 
     def _execute_stage(
-        self, run_id: str, name: str, *, _prepared: bool = False
+        self,
+        run_id: str,
+        name: str,
+        *,
+        _prepared: bool = False,
+        process_pool: ProcessPool | None = None,
     ) -> None:
         # The stage may have been submitted before the run was paused or
         # cancelled and only now got a worker; never start new work then.
         if not _prepared and self._interrupted(run_id):
             return
         stage = self._flow.stage(name)
-        if not _prepared and getattr(stage, "executor", Backend.THREAD) == Backend.PROCESS:
-            self._execute_stage_process(run_id, name)
+        entry_process = (
+            name == self._flow.stages[0].name
+            and getattr(self._flow, "entry_executor", Backend.THREAD)
+            == Backend.PROCESS
+        )
+        if not _prepared and (process_pool is not None or entry_process):
+            self._execute_stage_process(run_id, name, process_pool=process_pool)
             return
         run_state = self._run_state(run_id)
 
@@ -1036,7 +1126,13 @@ class Engine(Generic[S]):
 
         return self._commit(run_id, start)
 
-    def _execute_stage_process(self, run_id: str, name: str) -> None:
+    def _execute_stage_process(
+        self,
+        run_id: str,
+        name: str,
+        *,
+        process_pool: ProcessPool | None = None,
+    ) -> None:
         stage = self._flow.stage(name)
         snapshot = self._start_stage_commit(run_id, name, stage)
         values = {**snapshot.state, "run_id": run_id, "stage": name, "flow": self._flow.name}
@@ -1068,8 +1164,11 @@ class Engine(Generic[S]):
                 signals=self._store.pending_signals(run_id=run_id),
                 log_context=current_log_context(),
             )
+            runner = (
+                self._executor.run_process if process_pool is None else process_pool.run
+            )
             try:
-                result = self._executor.run_process(
+                result = runner(
                     request,
                     timeout=None,
                     status=lambda: self._store.run_status(run_id=run_id),
@@ -1176,6 +1275,7 @@ class Engine(Generic[S]):
         context: Context[Any],
         timeout: float | None,
         job_attempt: int,
+        pool: ProcessPool,
     ) -> dict[str, Any]:
         from .stage import Hooks, RetryPolicy
 
@@ -1196,12 +1296,10 @@ class Engine(Generic[S]):
             retry=RetryPolicy(max_attempts=1),
             on_error=job.on_error,
             hooks=clean_hooks(),
-            executor=None,
         )
         synthetic: Stage[Any] = Stage(
             name=state.stage.name,
             jobs=(child_job,),
-            executor=Backend.THREAD,
         )
         now = self._clock()
         stage_snapshot = StageSnapshot(
@@ -1231,7 +1329,7 @@ class Engine(Generic[S]):
             job_base=copy.deepcopy(base),
         )
         try:
-            result = self._executor.run_process(
+            result = pool.run(
                 request,
                 timeout=timeout,
                 status=lambda: self._store.run_status(run_id=run_id),
@@ -1351,6 +1449,24 @@ class Engine(Generic[S]):
                 or state.abort_failure is not None
             ):
                 break
+        if state.abort_failure is None and not (
+            state.interrupted
+            or state.suspended is not None
+            or state.deferred_at is not None
+        ):
+            for job in state.stage.iter_jobs():
+                summary = state.jobs.get(job.name)
+                if (
+                    summary is not None
+                    and summary.status is StageStatus.FAILED
+                    and job.on_error is OnError.ABORT
+                ):
+                    reason = summary.error or "job failed"
+                    state.abort_failure = (
+                        f"job {job.name!r} of stage {state.stage.name!r} failed: "
+                        f"{reason}"
+                    )
+                    break
         if state.interrupted:
             raise RunInterrupted(f"stage {state.stage.name!r} was interrupted")
         if state.suspended is not None:
@@ -1373,7 +1489,8 @@ class Engine(Generic[S]):
         pending = [
             job
             for job in group.items
-            if state.jobs[job.name].status is not StageStatus.SUCCEEDED
+            if state.jobs[job.name].status
+            not in (StageStatus.SUCCEEDED, StageStatus.FAILED)
         ]
         if not pending:
             return
@@ -1382,49 +1499,23 @@ class Engine(Generic[S]):
             if group.max_workers is None
             else min(group.max_workers, len(pending))
         )
-        if capacity == 1:
-            for job in pending:
-                if (
-                    state.suspended is not None
-                    or state.deferred_at is not None
-                    or state.abort_failure is not None
-                ):
-                    return
-                self.checkpoint(run_id)
-                self._run_job(
-                    run_id=run_id,
-                    state=state,
-                    job=job,
-                    services=services,
-                    runtime=runtime,
-                    attempt=attempt,
-                )
-            return
-
-        queue: deque[Job[Any]] = deque(pending)
-        lock = threading.Lock()
-        errors: list[BaseException] = []
-
-        parent_context = current_log_context()
-
-        def worker() -> None:
-            _set_context({**parent_context, "run_id": run_id, "stage": state.stage.name})
-            while True:
-                with lock:
+        backend = group.executor
+        process_pool = (
+            self._executor.new_process_pool(capacity)
+            if backend == Backend.PROCESS
+            else None
+        )
+        workers: ThreadPoolExecutor | None = None
+        try:
+            if capacity == 1:
+                for job in pending:
                     if (
-                        state.interrupted
-                        or state.suspended is not None
+                        state.suspended is not None
                         or state.deferred_at is not None
                         or state.abort_failure is not None
-                        or errors
-                        or not queue
                     ):
                         return
-                    if self._interrupted(run_id):
-                        state.interrupted = True
-                        return
-                    job = queue.popleft()
-                try:
+                    self.checkpoint(run_id)
                     self._run_job(
                         run_id=run_id,
                         state=state,
@@ -1432,26 +1523,72 @@ class Engine(Generic[S]):
                         services=services,
                         runtime=runtime,
                         attempt=attempt,
+                        process_pool=process_pool,
                     )
-                except BaseException as error:  # noqa: BLE001 - re-raised below
-                    with lock:
-                        errors.append(error)
-                    return
+                return
 
-        threads = [
-            threading.Thread(
-                target=worker,
-                name=f"crawlflow-job-{state.stage.name}",
-                daemon=True,
+            queue: deque[Job[Any]] = deque(pending)
+            lock = threading.Lock()
+            errors: list[BaseException] = []
+
+            parent_context = current_log_context()
+
+            def worker() -> None:
+                _set_context(
+                    {**parent_context, "run_id": run_id, "stage": state.stage.name}
+                )
+                while True:
+                    with lock:
+                        if (
+                            state.interrupted
+                            or state.suspended is not None
+                            or state.deferred_at is not None
+                            or state.abort_failure is not None
+                            or errors
+                            or not queue
+                        ):
+                            return
+                        if self._interrupted(run_id):
+                            state.interrupted = True
+                            return
+                        job = queue.popleft()
+                    try:
+                        self._run_job(
+                            run_id=run_id,
+                            state=state,
+                            job=job,
+                            services=services,
+                            runtime=runtime,
+                            attempt=attempt,
+                            process_pool=process_pool,
+                        )
+                    except BaseException as error:  # noqa: BLE001 - re-raised below
+                        with lock:
+                            errors.append(error)
+                        return
+
+            prefix = (
+                f"crawlflow-process-group-{state.stage.name}"
+                if backend == Backend.PROCESS
+                else f"crawlflow-job-{state.stage.name}"
             )
-            for _ in range(capacity)
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        if errors:
-            raise errors[0]
+            workers = ThreadPoolExecutor(max_workers=capacity, thread_name_prefix=prefix)
+            futures = [workers.submit(worker) for _ in range(capacity)]
+            unexpected: list[BaseException] = []
+            for future in futures:
+                try:
+                    future.result()
+                except BaseException as error:  # noqa: BLE001 - re-raised below
+                    unexpected.append(error)
+            if errors:
+                raise errors[0]
+            if unexpected:
+                raise unexpected[0]
+        finally:
+            if workers is not None:
+                workers.shutdown(wait=True)
+            if process_pool is not None:
+                process_pool.shutdown(wait=True)
 
     def _run_job(
         self,
@@ -1462,6 +1599,7 @@ class Engine(Generic[S]):
         services: _Services,
         runtime: dict[str, Any],
         attempt: int,
+        process_pool: ProcessPool | None = None,
     ) -> None:
         context_token = _set_context(
             {**current_log_context(), "job": job.name, "attempt": 0}
@@ -1474,6 +1612,7 @@ class Engine(Generic[S]):
                 services=services,
                 runtime=runtime,
                 attempt=attempt,
+                process_pool=process_pool,
             )
         finally:
             _reset_context(context_token)
@@ -1487,9 +1626,10 @@ class Engine(Generic[S]):
         services: _Services,
         runtime: dict[str, Any],
         attempt: int,
+        process_pool: ProcessPool | None = None,
     ) -> None:
         summary = state.jobs[job.name]
-        if summary.status is StageStatus.SUCCEEDED:
+        if summary.status in (StageStatus.SUCCEEDED, StageStatus.FAILED):
             return
         base = copy.deepcopy(state.working)
         steps = cast("tuple[JobStep, ...]", state.stage.jobs)
@@ -1521,12 +1661,10 @@ class Engine(Generic[S]):
             context.job_attempt = job_attempt
             context.state = copy.deepcopy(base)
             _set_context({**current_log_context(), "job": job.name, "attempt": job_attempt})
-            process_job = (
-                getattr(state.stage, "executor", Backend.THREAD) == Backend.THREAD
-                and getattr(job, "executor", None) == Backend.PROCESS
-            )
+            task_scope = ResourceScope()
+            context.services = services.for_task(task_scope)
             try:
-                if process_job:
+                if process_pool is not None:
                     outcome = self._run_job_process(
                         run_id=run_id,
                         state=state,
@@ -1535,6 +1673,7 @@ class Engine(Generic[S]):
                         context=context,
                         timeout=timeout,
                         job_attempt=job_attempt,
+                        pool=process_pool,
                     )
                     if outcome["started"]:
                         self._emit(
@@ -1711,6 +1850,13 @@ class Engine(Generic[S]):
                     },
                 )
                 return
+            finally:
+                self._close_task_scope(
+                    run_id=run_id,
+                    stage_name=state.stage.name,
+                    job_name=job.name,
+                    scope=task_scope,
+                )
 
     def _run_job_error_hook(
         self,
@@ -2197,14 +2343,26 @@ class _Services:
         engine: Engine[Any],
         run_id: str,
         stage: Stage[Any],
-        scope: _RuntimeScope,
+        scope: ResourceScope,
         attempt_state: _StageAttempt | None = None,
+        task_scope: ResourceScope | None = None,
     ) -> None:
         self._engine = engine
         self._run_id = run_id
         self._stage = stage
         self._scope = scope
         self._attempt_state = attempt_state
+        self._task_scope = task_scope
+
+    def for_task(self, task_scope: ResourceScope) -> _Services:
+        return _Services(
+            self._engine,
+            self._run_id,
+            self._stage,
+            self._scope,
+            self._attempt_state,
+            task_scope=task_scope,
+        )
 
     def checkpoint(self) -> None:
         self._engine.checkpoint(self._run_id)
@@ -2216,6 +2374,42 @@ class _Services:
         dispose: Callable[[Any], Any] | None = None,
     ) -> Any:
         return self._scope.acquire(key, factory, dispose)
+
+    def acquire_scoped(
+        self,
+        scope: str,
+        key: str,
+        factory: Callable[[], Any],
+        dispose: Callable[[Any], Any] | None,
+    ) -> Any:
+        target = self._target_scope(scope)
+        return target.acquire(key, factory, dispose)
+
+    def resolve(
+        self,
+        ref: ResourceRef,
+        *,
+        scope: str = "run",
+        lease: float | None = None,
+    ) -> Any:
+        return self._engine._resolve_resource(
+            run_id=self._run_id,
+            ref=ref,
+            scope=self._target_scope(scope),
+            lease=lease,
+        )
+
+    def _target_scope(self, scope: str) -> ResourceScope:
+        if scope == "task":
+            if self._task_scope is None:
+                raise ResourceError("task scope is only available inside a job")
+            return self._task_scope
+        if scope == "app":
+            app_scope = self._engine.app_scope
+            if app_scope is None:
+                raise ResourceError("app scope is not available for this engine")
+            return app_scope
+        return self._scope
 
     def on_cleanup(self, fn: Callable[[], Any]) -> None:
         self._scope.on_cleanup(fn)

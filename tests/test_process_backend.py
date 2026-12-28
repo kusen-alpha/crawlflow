@@ -22,6 +22,7 @@ from crawlflow import (
     Stage,
     StageSnapshot,
     StageStatus,
+    parallel,
 )
 from crawlflow.errors import (
     ProcessExecutionError,
@@ -212,8 +213,8 @@ def _wait_for_status(
 
 
 def test_stage_process(tmp_path: Any) -> None:
-    stage = Stage(name="p", jobs=(Job(stage_fn, name="s"),), executor="process")
-    flow = Flow(name="f", entry=stage)
+    stage = Stage(name="p", jobs=(Job(stage_fn, name="s"),))
+    flow = Flow(name="f", entry=stage, entry_executor="process")
     store = SQLiteStateStore(str(tmp_path / "db.sqlite"))
     executor = Executor(max_workers=2, process_workers=1)
     try:
@@ -228,7 +229,10 @@ def test_stage_process(tmp_path: Any) -> None:
 
 
 def test_job_process(tmp_path: Any) -> None:
-    stage = Stage(name="p", jobs=(Job(job_fn, name="j", executor="process"),))
+    stage = Stage(
+        name="p",
+        jobs=(parallel(Job(job_fn, name="j"), executor="process"),),
+    )
     flow = Flow(name="f", entry=stage)
     store = SQLiteStateStore(str(tmp_path / "db.sqlite"))
     executor = Executor(max_workers=2, process_workers=1)
@@ -247,9 +251,8 @@ def test_process_stage_events_cleanup_wait(tmp_path: Any) -> None:
             Job(_proc_acquire_and_event, name="j"),
             Job(_proc_wait, name="w"),
         ),
-        executor="process",
     )
-    flow = Flow(name="pflow", entry=stage_obj)
+    flow = Flow(name="pflow", entry=stage_obj, entry_executor="process")
     store = InMemoryStateStore()
     executor = Executor(max_workers=2, process_workers=1)
     app = App(
@@ -277,7 +280,7 @@ def test_process_stage_events_cleanup_wait(tmp_path: Any) -> None:
         )
         # The child scope closes (and disposes) before the suspended child exits.
         assert log_file.read_text(encoding="utf-8") == "disposed"
-        app.control.signal(run_id="r1", name="go", payload={"x": 1})
+        app.control.signal_receipt(run_id="r1", name="go", payload={"x": 1})
         deadline = time.time() + 8
         while time.time() < deadline:
             snap = store.snapshot(run_id="r1")
@@ -297,10 +300,9 @@ def test_process_stage_hooks_events_and_log_context() -> None:
     stage = Stage(
         name="p",
         jobs=(Job(_proc_emit_and_context, name="j"),),
-        executor="process",
         hooks=Hooks(on_start=_proc_hook_start, on_end=_proc_hook_end),
     )
-    flow = Flow(name="pflow", entry=stage)
+    flow = Flow(name="pflow", entry=stage, entry_executor="process")
     store = InMemoryStateStore()
     executor = Executor(max_workers=2, process_workers=1)
     try:
@@ -330,9 +332,8 @@ def test_process_stage_cleanup_failure_events() -> None:
     stage = Stage(
         name="p",
         jobs=(Job(_proc_cleanup_fail, name="j"),),
-        executor="process",
     )
-    flow = Flow(name="pflow", entry=stage)
+    flow = Flow(name="pflow", entry=stage, entry_executor="process")
     store = InMemoryStateStore()
     executor = Executor(max_workers=2, process_workers=1)
     try:
@@ -352,9 +353,8 @@ def test_process_timeout_kills_and_fails() -> None:
     stage_obj = Stage(
         name="p",
         jobs=(Job(_proc_sleep_forever, name="j", timeout=0.3),),
-        executor="process",
     )
-    flow = Flow(name="pflow", entry=stage_obj)
+    flow = Flow(name="pflow", entry=stage_obj, entry_executor="process")
     store = InMemoryStateStore()
     engine = flow.build(store=store)
     try:
@@ -369,9 +369,8 @@ def test_process_cancel_grace_kills() -> None:
     stage_obj = Stage(
         name="p",
         jobs=(Job(_proc_sleep_forever, name="j"),),
-        executor="process",
     )
-    flow = Flow(name="pflow", entry=stage_obj)
+    flow = Flow(name="pflow", entry=stage_obj, entry_executor="process")
     store = InMemoryStateStore()
     executor = Executor(max_workers=2, process_workers=1, cancel_grace=0.2)
     app = App(
@@ -409,9 +408,8 @@ def test_process_pause_then_resume(tmp_path: Any) -> None:
     stage = Stage(
         name="p",
         jobs=(Job(_proc_until_file, name="j"),),
-        executor="process",
     )
-    flow = Flow(name="pflow", entry=stage)
+    flow = Flow(name="pflow", entry=stage, entry_executor="process")
     store = InMemoryStateStore()
     executor = Executor(max_workers=2, process_workers=1)
     app = App(
@@ -459,7 +457,7 @@ def test_process_pause_then_resume(tmp_path: Any) -> None:
 def test_process_job_wait_and_events() -> None:
     stage = Stage(
         name="p",
-        jobs=(Job(_job_wait, name="w", executor="process"),),
+        jobs=(parallel(Job(_job_wait, name="w"), executor="process"),),
     )
     flow = Flow(name="pflow", entry=stage)
     store = InMemoryStateStore()
@@ -481,7 +479,7 @@ def test_process_job_wait_and_events() -> None:
                 break
             time.sleep(0.02)
         assert store.snapshot(run_id="r1").status is RunStatus.WAITING  # type: ignore[union-attr]
-        app.control.signal(run_id="r1", name="job-go", payload="ok")
+        app.control.signal_receipt(run_id="r1", name="job-go", payload="ok")
         deadline = time.time() + 8
         while time.time() < deadline:
             snap = store.snapshot(run_id="r1")
@@ -514,11 +512,13 @@ def test_process_job_retry() -> None:
     stage = Stage(
         name="p",
         jobs=(
-            Job(
-                _job_flaky,
-                name="j",
+            parallel(
+                Job(
+                    _job_flaky,
+                    name="j",
+                    retry=RetryPolicy(max_attempts=2),
+                ),
                 executor="process",
-                retry=RetryPolicy(max_attempts=2),
             ),
         ),
     )
@@ -540,7 +540,7 @@ def test_process_job_retry() -> None:
 def test_process_job_failure_and_timeout() -> None:
     fail_stage = Stage(
         name="p",
-        jobs=(Job(_job_fail, name="j", executor="process"),),
+        jobs=(parallel(Job(_job_fail, name="j"), executor="process"),),
     )
     fail_flow = Flow(name="fail", entry=fail_stage)
     store = InMemoryStateStore()
@@ -553,11 +553,13 @@ def test_process_job_failure_and_timeout() -> None:
         timeout_stage = Stage(
             name="p",
             jobs=(
-                Job(
-                    _job_sleep_forever,
-                    name="j",
+                parallel(
+                    Job(
+                        _job_sleep_forever,
+                        name="j",
+                        timeout=0.3,
+                    ),
                     executor="process",
-                    timeout=0.3,
                 ),
             ),
         )
@@ -572,12 +574,12 @@ def test_process_job_failure_and_timeout() -> None:
 def test_process_job_crash_replaces_worker() -> None:
     crash_stage = Stage(
         name="p",
-        jobs=(Job(_job_exit, name="j", executor="process"),),
+        jobs=(parallel(Job(_job_exit, name="j"), executor="process"),),
     )
     crash_flow = Flow(name="crash", entry=crash_stage)
     good_stage = Stage(
         name="p",
-        jobs=(Job(job_process_fn, name="j", executor="process"),),
+        jobs=(parallel(Job(job_process_fn, name="j"), executor="process"),),
     )
     good_flow = Flow(name="good", entry=good_stage)
     store = InMemoryStateStore()
@@ -608,7 +610,8 @@ def test_process_job_crash_replaces_worker() -> None:
 def test_max_tasks_per_child_recycles_worker() -> None:
     flow = Flow(
         name="pid",
-        entry=Stage(name="p", jobs=(Job(stage_fn, name="j"),), executor="process"),
+        entry=Stage(name="p", jobs=(Job(stage_fn, name="j"),)),
+        entry_executor="process",
     )
     store = InMemoryStateStore()
     executor = Executor(
@@ -632,32 +635,27 @@ def test_process_flow_validation() -> None:
     with pytest.raises(FlowConfigError, match="executor"):
         Flow(
             name="bad",
-            entry=Stage(name="s", jobs=(Job(stage_fn, name="j"),), executor="remote"),
+            entry=Stage(name="s", jobs=(Job(stage_fn, name="j"),)),
+            entry_executor="remote",
         )
     with pytest.raises(FlowConfigError, match="executor"):
-        Flow(
-            name="bad",
-            entry=Stage(
-                    name="s",
-                    jobs=(Job(stage_fn, name="j", executor="remote"),),
-                ),
-        )
+        parallel(Job(stage_fn, name="j"), executor="remote")
     with pytest.raises(FlowConfigError, match="nested process"):
         Flow(
             name="bad",
             entry=Stage(
-                    name="s",
-                    jobs=(Job(stage_fn, name="j", executor="process"),),
-                    executor="process",
-                ),
+                name="s",
+                jobs=(parallel(Job(stage_fn, name="j"), executor="process"),),
+            ),
+            entry_executor="process",
         )
     with pytest.raises(FlowConfigError, match="not picklable"):
         Flow(
             name="bad",
             entry=Stage(
-                    name="s",
-                    jobs=(Job(lambda ctx: None, name="j", executor="process"),),
-                ),
+                name="s",
+                jobs=(parallel(Job(lambda ctx: None, name="j"), executor="process"),),
+            ),
         )
 
     def local_hook(ctx: Any) -> None:
@@ -667,21 +665,30 @@ def test_process_flow_validation() -> None:
         Flow(
             name="bad",
             entry=Stage(
-                    name="s",
-                    jobs=(Job(stage_fn, name="j"),),
-                    executor="process",
-                    hooks=Hooks(on_start=local_hook),
-                ),
+                name="s",
+                jobs=(Job(stage_fn, name="j"),),
+                hooks=Hooks(on_start=local_hook),
+            ),
+            entry_executor="process",
         )
-    # A process job in a thread stage with a local callable is rejected too.
+    # A process Job group in a thread stage with a local callable is rejected too.
     with pytest.raises(FlowConfigError, match="not picklable"):
         Flow(
             name="bad",
             entry=Stage(
-                    name="s",
-                    jobs=(Job(local_hook, name="j", executor="process"),),
-                ),
+                name="s",
+                jobs=(parallel(Job(local_hook, name="j"), executor="process"),),
+            ),
         )
+    # A process successor group containing a process Job group is nested.
+    root = Stage(name="root", jobs=(Job(stage_fn, name="root"),))
+    inner = Stage(
+        name="inner",
+        jobs=(parallel(Job(stage_fn, name="inner"), executor="process"),),
+    )
+    root.next_stages = parallel(inner, executor="process")
+    with pytest.raises(FlowConfigError, match="nested process"):
+        Flow(name="bad", entry=root)
 
 
 # --------------------------------------------------------------- child internals
@@ -758,6 +765,24 @@ def test_execute_request_internal_error() -> None:
     assert result.ok is False
     assert result.error_kind == "internal"
     assert "StateSerializationError" in (result.error_message or "")
+
+
+def test_execute_request_error_closes_run_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crawlflow.engine import Engine
+
+    stage = Stage(name="s", jobs=(Job(stage_fn, name="j"),))
+
+    def explode(self: Any, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("child exploded")
+
+    monkeypatch.setattr(Engine, "_execute_stage", explode)
+    result = _execute_request(_request(stage))
+    assert result.ok is False
+    assert result.error_kind == "internal"
+    assert "RuntimeError: child exploded" in (result.error_message or "")
+    assert result.cleanup_failures == []
 
 
 class _FakeConnection:
@@ -1135,18 +1160,20 @@ def test_process_job_hooks_and_no_timeout_wait() -> None:
     hooked = Stage(
         name="p",
         jobs=(
-            Job(
-                job_process_fn,
-                name="j",
+            parallel(
+                Job(
+                    job_process_fn,
+                    name="j",
+                    hooks=Hooks(on_start=_job_hook_start, on_end=_job_hook_end),
+                ),
                 executor="process",
-                hooks=Hooks(on_start=_job_hook_start, on_end=_job_hook_end),
             ),
         ),
     )
     hooked_flow = Flow(name="hooked", entry=hooked)
     wait_stage = Stage(
         name="p",
-        jobs=(Job(_job_wait_no_timeout, name="w", executor="process"),),
+        jobs=(parallel(Job(_job_wait_no_timeout, name="w"), executor="process"),),
     )
     wait_flow = Flow(name="nowait-timeout", entry=wait_stage)
     store = InMemoryStateStore()
@@ -1175,7 +1202,7 @@ def test_process_job_hooks_and_no_timeout_wait() -> None:
         waiting = store.snapshot(run_id="w1")
         assert waiting is not None and waiting.status is RunStatus.WAITING, waiting
         assert waiting.waits and waiting.waits[0].deadline is None
-        app.control.signal(run_id="w1", name="job-go", payload="late")
+        app.control.signal_receipt(run_id="w1", name="job-go", payload="late")
         deadline = time.time() + 8
         while time.time() < deadline:
             snap = store.snapshot(run_id="w1")
@@ -1193,7 +1220,7 @@ def test_process_job_hooks_and_no_timeout_wait() -> None:
 def test_process_job_cancel_grace() -> None:
     stage = Stage(
         name="p",
-        jobs=(Job(_job_sleep_forever, name="j", executor="process"),),
+        jobs=(parallel(Job(_job_sleep_forever, name="j"), executor="process"),),
     )
     flow = Flow(name="job-cancel", entry=stage)
     store = InMemoryStateStore()
@@ -1231,7 +1258,12 @@ def test_process_job_cancel_grace() -> None:
 def test_process_job_cancel_grace_kills_unresponsive_job() -> None:
     stage = Stage(
         name="p",
-        jobs=(Job(_job_block_without_checkpoint, name="j", executor="process"),),
+        jobs=(
+            parallel(
+                Job(_job_block_without_checkpoint, name="j"),
+                executor="process",
+            ),
+        ),
     )
     flow = Flow(name="job-kill", entry=stage)
     store = InMemoryStateStore()

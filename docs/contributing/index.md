@@ -1,4 +1,4 @@
-# 贡献概览
+# 贡献
 
 crawlflow 的目标是保持小的核心与清晰的边界。提交改动前，请先确认它属于框架能力，而不是某个具体业务的实现。
 
@@ -35,7 +35,9 @@ fastapi、mypy 与 ruff；`docs` extra 包含 mkdocs-material。
 - Flow 是由入口 + `next_stages` 值计划组成的 Stage 树（元组串行、`parallel(...)` 组并行），不引入 DAG、
   条件分支、环回或子 Run 等新调度概念；
 - 新增错误类型继承 `CrawlflowError`；控制面语义错误继承 `ControlError` 并携带 `status_code`；
-- 存储实现必须返回深拷贝或新对象，测试同时覆盖内存与 SQLite 后端。
+- 存储实现必须返回深拷贝或新对象，测试同时覆盖内存与 SQLite 后端；
+- 资源作用域清理顺序、关闭语义与租约协议变更必须同步 `docs/guides/resources.md`、`docs/guides/state-stores.md` 与 `docs/reference/`；
+  `App.close` 的释放顺序与 `add_maintenance` 行为变更需同步指南与参考页。
 
 ## 改动范围
 
@@ -44,10 +46,12 @@ fastapi、mypy 与 ruff；`docs` extra 包含 mkdocs-material。
 | 新公开类/函数 | `crawlflow/__init__.py`、`docs/reference/` |
 | 新事件类型 | `EventType`、事件目录、引擎测试 |
 | Job 计划/失败语义变化 | `tests/test_flow.py`、`test_jobs.py`、`test_failure_semantics.py`、`docs/design/` |
-| 新存储后端 | `StateStore` 协议、跨后端参数化测试（`test_stores.py`、`test_state_store_06.py`） |
-| 协调策略变化 | `tests/test_coordinator.py`、`docs/guides/stages.md` |
+| 新存储后端 | `StateStore` 协议（含资源租约方法）、跨后端参数化测试（`test_stores.py`、`test_state_store_06.py`、`test_resources.py`） |
+| 资源作用域 / `ResourceRef` / resolver / 租约 | `resources.py`、`tests/test_resources.py`、`tests/test_cleanup.py`、`docs/guides/resources.md`、`docs/reference/` |
+| `App` 生命周期 / 维护任务 | `tests/test_app.py`、`tests/test_resources.py`、`docs/guides/resources.md`、`docs/guides/deployment.md`、`docs/reference/python-api.md` |
+| 协调策略变化 | `tests/test_coordinator.py`、`docs/guides/concurrency.md` |
 | 进程后端语义 | `tests/test_process_backend.py`、`test_cross_process.py`、`docs/design/architecture.md` |
-| 控制面行为 | `ControlPlane`、FastAPI 适配器测试、错误映射表 |
+| 控制面行为 | `ControlPlane`、标准 REST API 测试（`test_rest_api.py` / `test_rest_store.py`）、错误映射表、控制台测试 |
 | 引擎执行语义 | 引擎测试（Stage 计划调度/Job 重试/超时/续跑/暂停/wait/进程）、`docs/design/` |
 | 文档行为描述 | 对应指南页与 `docs/reference/` |
 
@@ -62,6 +66,7 @@ fastapi、mypy 与 ruff；`docs` extra 包含 mkdocs-material。
 
 - 内部链接使用相对路径（`../guides/...`）；
 - 示例必须对应现有 API，不展示不存在的参数；
+- 新增指南页需同步 `mkdocs.yml` 导航、`docs/guides/index.md` 与首页文档地图；
 - 事件与状态字段以 `docs/reference/state-machine.md` 为准；
 - 设计决策变化时更新 `docs/design/decisions.md`，而不是只改指南。
 

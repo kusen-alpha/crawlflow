@@ -9,7 +9,7 @@ import json
 import os
 import sys
 
-from crawlflow import Flow, SQLiteStateStore, stage
+from crawlflow import Flow, SQLiteStateStore, Stage, job
 from crawlflow.worker import execute_pending_command
 
 
@@ -17,23 +17,33 @@ def make_client():
     return {"ok": True}
 
 
-@stage(name="resource")
-def resource(ctx):
-    ctx.acquire("client", make_client)
+class Work(Stage[dict]):
+    name = "work"
+
+    @job(name="work")
+    def work(self, ctx):
+        assert ctx.acquire("client", make_client)["ok"]
+        ctx.state["collected"] = True
+        if os.environ.get("CF_FAIL") == "1":
+            raise RuntimeError("forced failure")
+        ctx.state["uploaded"] = True
+
+    jobs = (work,)
 
 
-@stage(name="work")
-def work(ctx):
-    assert ctx.acquire("client", make_client)["ok"]
-    ctx.state["collected"] = True
-    if os.environ.get("CF_FAIL") == "1":
-        raise RuntimeError("forced failure")
-    ctx.state["uploaded"] = True
+class Resource(Stage[dict]):
+    name = "resource"
+
+    @job(name="resource")
+    def resource(self, ctx):
+        ctx.acquire("client", make_client)
+
+    jobs = (resource,)
+    next_stages = (Work,)
 
 
 def build(db_path):
-    resource.next_stages = (work,)
-    flow = Flow(name="cross", entry=resource)
+    flow = Flow(name="cross", entry=Resource)
     store = SQLiteStateStore(db_path)
     return flow.build(store=store), store
 

@@ -167,8 +167,14 @@ def _execute_request(
             cleanup_failures=cleanup_failures,
         )
     except BaseException as error:  # noqa: BLE001 - returned to parent
+        cleanup_failures = []
+        if engine is not None:
+            scope = engine._scopes.pop(request.run_id, None)
+            if scope is not None:
+                cleanup_failures = scope.close()
         return ProcessResult(
             ok=False,
+            cleanup_failures=cleanup_failures,
             error_kind="internal",
             error_message=f"{type(error).__name__}: {error}",
         )

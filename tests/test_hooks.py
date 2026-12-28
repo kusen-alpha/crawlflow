@@ -46,12 +46,37 @@ class FakeStore:
         return event
 
     def events(
-        self, *, run_id: str, after_seq: int | None = None, limit: int | None = None
+        self,
+        *,
+        run_id: str,
+        after_seq: int | None = None,
+        limit: int | None = None,
+        before_seq: int | None = None,
+        tail: bool = False,
     ) -> Any:
-        return self._record("events", run_id=run_id, after_seq=after_seq, limit=limit)
+        return self._record(
+            "events",
+            run_id=run_id,
+            after_seq=after_seq,
+            limit=limit,
+            before_seq=before_seq,
+            tail=tail,
+        )
 
     def runs(self, *, status: RunStatus | None = None, limit: int = 50) -> Any:
         return self._record("runs", status=status, limit=limit)
+
+    def query_runs(self, *, query: Any) -> Any:
+        return self._record("query_runs", query=query)
+
+    def count_runs(self, *, query: Any) -> Any:
+        return self._record("count_runs", query=query)
+
+    def run_counts(self, *, query: Any) -> Any:
+        return self._record("run_counts", query=query)
+
+    def last_event_position(self) -> Any:
+        return self._record("last_event_position")
 
     def enqueue_command(
         self,
@@ -114,7 +139,13 @@ def test_event_hooks_delegates_every_store_operation() -> None:
         "save_snapshot",
     )
     assert hooks.events(run_id="r1", after_seq=3, limit=4) == ("ok", "events")
+    assert hooks.events(run_id="r1", before_seq=9, limit=4) == ("ok", "events")
+    assert hooks.events(run_id="r1", tail=True, limit=4) == ("ok", "events")
     assert hooks.runs(status=RunStatus.FAILED, limit=5) == ("ok", "runs")
+    assert hooks.query_runs(query="q") == ("ok", "query_runs")
+    assert hooks.count_runs(query="q") == ("ok", "count_runs")
+    assert hooks.run_counts(query="q") == ("ok", "run_counts")
+    assert hooks.last_event_position() == ("ok", "last_event_position")
     assert hooks.enqueue_command(run_id="r1", stage="s", kind=CommandKind.RETRY) == (
         "ok",
         "enqueue_command",
@@ -139,7 +170,13 @@ def test_event_hooks_delegates_every_store_operation() -> None:
         "check_state",
         "save_snapshot",
         "events",
+        "events",
+        "events",
         "runs",
+        "query_runs",
+        "count_runs",
+        "run_counts",
+        "last_event_position",
         "enqueue_command",
         "claim_command",
         "renew_command",
@@ -151,7 +188,23 @@ def test_event_hooks_delegates_every_store_operation() -> None:
     ]
     defaults = store.calls[1][1]
     assert defaults == {"run_id": "r1", "include_state": True}
-    assert store.calls[7][1] == {"status": RunStatus.FAILED, "limit": 5}
+    assert store.calls[7][1] == {
+        "run_id": "r1",
+        "after_seq": None,
+        "limit": 4,
+        "before_seq": 9,
+        "tail": False,
+    }
+    assert store.calls[8][1] == {
+        "run_id": "r1",
+        "after_seq": None,
+        "limit": 4,
+        "before_seq": None,
+        "tail": True,
+    }
+    assert store.calls[9][1] == {"status": RunStatus.FAILED, "limit": 5}
+    assert store.calls[10][1] == {"query": "q"}
+    assert store.calls[13][1] == {}
 
 
 def test_listeners_receive_events_and_can_be_removed() -> None:

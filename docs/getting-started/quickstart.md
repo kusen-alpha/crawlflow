@@ -1,10 +1,12 @@
 # 第一个流程
 
-用三段通过 `next_stages` 组成 Stage 计划的流程跑通一次运行，再演示 Stage 内 Job 计划、失败续跑、暂停/注入/恢复与控制面重试。
+用三段通过 `next_stages` 组成 Stage 计划的流程完成一次运行，再演示 Stage 内 Job 计划、失败续跑、暂停/注入/恢复与控制面重试。
+
+> 示例中的 `open_session`、`fetch_cookies`、`parse`、`upload` 为业务占位函数；可直接运行的最小示例见 [安装](install.md)。
 
 ## 1. 定义状态
 
-`state` 只放可序列化的值；session、浏览器等活对象放进 `runtime`（用 `ctx.acquire` 惰性获取）。
+`state` 只放可序列化的值；session、浏览器等活对象放进 `runtime` 或资源作用域（用 `ctx.acquire` / `ctx.resolve` 惰性获取，详见 [资源与生命周期](../guides/resources.md)）。
 
 ```python title="demo_flow.py"
 from typing import TypedDict
@@ -65,7 +67,7 @@ class Collect(Stage[TaskState]):
 `next_stages` 是类属性而不是方法，因此被引用的 Stage 要先定义；也可以在构造后给实例赋值。
 `upload` 里的两个 Job 由 `parallel(upload_main, upload_backup, max_workers=2)` 成组，`max_workers=2` 允许它们
 并发执行（不写 `max_workers` 时组内全部同时启动，写 `1` 则退化为声明顺序）；
-`upload_backup` 的 `on_error="skip"` 表示它失败只把该 Job 记为 `failed`，不拖垮 Stage，后续 Job（若有）继续执行；
+`upload_backup` 的 `on_error="skip"` 表示它失败只把该 Job 记为 `failed`，不影响 Stage 继续执行，后续 Job（若有）继续执行；
 默认 `on_error="abort"` 的 Job 失败时组内已启动的 Job 跑完、未启动的不再启动，后续 Job 组不再启动，Stage 失败、运行判 `failed`，未启动的 Stage
 保持 `pending`。`state` 是共享的普通字典：引擎不校验键是否存在，并行写同一键按提交顺序合并（last-writer-wins），
 形状由 `TaskState` 表达。Stage 只通过 `next_stages` 声明后继计划：元组按声明顺序串行，`parallel(...)` 并行
@@ -84,7 +86,7 @@ engine = flow.build(store=store)
 snapshot = engine.run(run_id="task-1", initial_state={"task_id": "task-1"})
 print(snapshot.status.value)   # succeeded
 print(dict(snapshot.state))    # {'task_id': ..., 'cookies': {...}, 'rows': [...], 'uploaded': True}
-print(snapshot.stages["upload"].jobs["upload_backup"].status)   # failed（on_error="skip" 不拖垮 Stage）
+print(snapshot.stages["upload"].jobs["upload_backup"].status)   # failed（on_error="skip" 不影响 Stage 成功）
 ```
 
 一次运行沿后继计划推进：
@@ -148,16 +150,15 @@ from fastapi import FastAPI
 
 from crawlflow import App
 
-service = App(store=store, flows=[flow], workers=4)
-app = FastAPI()
-app.include_router(service.router(prefix="/runs"))   # 控制面 /runs + 内置控制台 /ui
+service = App(store=store, flows=[flow], workers=4, ui=True)
+api = FastAPI()
+api.include_router(service.api_router(prefix="/api/v1", ui=True))   # 标准 REST API + 内置控制台 /ui
 ```
 
-常驻服务更推荐 `App`，它把 worker 池、注册表与执行器都装配好，`router(prefix="/runs", ui_prefix="/ui")` 额外暴露
-`GET /flows`、`POST /runs`（入队并返回 202）、信号、暂停/恢复/取消、失败 Stage 重试、状态注入与内置最小控制台
-`GET /ui`（观察运行/Stage/Job 状态与错误，执行重试、暂停/恢复/取消与发送 signal；`ui_prefix=None` 可关闭）。
-只想要控制路由时也可以直接用
-`crawlflow.control.fastapi.build_router(control=ControlPlane(store=store))`；未安装 FastAPI 时核心执行不受影响。
+常驻服务更推荐 `App`，它把 worker 池、注册表与执行器都装配好，`api_router(prefix="/api/v1", ui=True)` 暴露
+版本化标准 REST API（`/flows`、`/runs`、信号、暂停/恢复/取消、失败 Stage 重试、状态注入、事件与 SSE）以及
+内置控制台。控制台默认关闭，需 `App(ui=True)` 或 `api_router(ui=True)` 开启；开启后可查看运行/流程/运行图、
+启动任务、注入 state、暂停/取消与重试，实时刷新周期可配（1s/2s/5s/暂停）。未安装 FastAPI 时核心执行不受影响。
 详见[控制面与重试](../guides/control-plane.md)。
 
 ## 7. 生命周期钩子
@@ -180,8 +181,8 @@ def flow_ended(snapshot: RunSnapshot) -> None:
 flow = Flow(name="demo", entry=Collect(), hooks=hooks)
 ```
 
-Stage / Job 钩子用同一套 API，`Stage(hooks=...)` 或类体内声明 `hooks = Hooks()`；类体内第一个参数为
-`self` 的 `@job` 方法与钩子方法会绑定到 Stage 实例：
+Stage / Job 钩子用同一套 API：`Stage(hooks=...)`、`Job(hooks=...)` 或类体内声明 `hooks = Hooks()`；类体内
+第一个参数为 `self` 的 `@job` 方法与钩子方法会绑定到 Stage 实例：
 
 ```python
 class Login(Stage[TaskState]):
@@ -199,17 +200,16 @@ class Login(Stage[TaskState]):
     jobs = (session,)
 ```
 
-同一钩子位可叠加多个监听器（按注册顺序执行）；`Hooks` 支持 `remove(kind, fn)` / `clear(kind=None)`，运行期
-也可增删。钩子异常始终严格：任一监听器抛错即停止该槽位并进入该层失败/重试路径。`on_start` / `on_end` 是
-执行环节，钩子对 `state` 的写入随结果一起提交；`on_error` 只在最终失败/中断时触发一次，其写入随失败/中断快照
-提交。Job 的 `on_error` 在 `on_error="skip"` 的 Job 最终失败时也会触发，但不触发 Stage 的 `on_error`。
-Flow 的 `on_start` 仅在首次运行时触发，`on_end` 仅成功提交前触发，暂停/取消不触发 Flow 钩子。
-Stage 钩子中 `ctx.job` 为 `None`、`ctx.job_attempt` 为 `0`，`ctx.attempt` 是 Stage 的访问计数。
-完整时点与语义见 [Stage 契约](../guides/stages.md#生命周期钩子)。
+同一钩子位可叠加多个监听器并可在运行期增删；`on_start` / `on_end` 属于执行链、写入随结果提交，任意监听器
+异常按该层失败/重试路径传播；`on_error` 仅在最终失败/中断时触发一次。完整时分与语义见
+[生命周期钩子](../guides/hooks.md)。
 
 ## 下一步
 
-- 完整执行语义（后继计划、Job 计划与并行组、失败语义、Job 级续跑、重试/超时、process 后端、wait/signal、
-  清理、协调、钩子）：[Stage 契约](../guides/stages.md)
+- 完整执行语义（后继计划、Job 计划与并行组、失败语义、Job 级续跑、重试/超时、process 后端、协调）：
+  [Stage 契约](../guides/stages.md)
+- 生命周期钩子完整语义：[生命周期钩子](../guides/hooks.md)
+- 三级资源作用域、`ResourceRef`/resolver、持久租约与 App 生命周期：[资源与生命周期](../guides/resources.md)
+- 调度准入、暂停/取消与 wait/signal：[并发与等待](../guides/concurrency.md)
 - 选择持久化后端：[状态存储](../guides/state-stores.md)
 - 字段级签名：[Python API](../reference/python-api.md)

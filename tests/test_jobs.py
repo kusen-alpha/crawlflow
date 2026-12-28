@@ -725,31 +725,6 @@ def test_control_retry_mode_unfinished_keeps_succeeded_jobs() -> None:
         engine.close()
 
 
-def test_fastapi_retry_mode_parameter() -> None:
-    pytest.importorskip("fastapi")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from crawlflow.control.fastapi import build_router
-
-    store = InMemoryStateStore()
-    flow, _ = failing_jobs_flow()
-    run_flow(flow, store)
-    api = FastAPI()
-    api.include_router(build_router(control=ControlPlane(store=store)))
-    client = TestClient(api)
-
-    assert (
-        client.post("/runs/r1/stages/s/retry", params={"mode": "everything"}).status_code
-        == 400
-    )
-
-    accepted = client.post("/runs/r1/stages/s/retry", params={"mode": "all"})
-    assert accepted.status_code == 202
-    assert accepted.json()["status"] == "pending"
-    assert store.snapshot(run_id="r1").stages["s"].partial_state is None
-
-
 def test_control_retry_skips_a_fully_succeeded_group() -> None:
     calls = {"left": 0, "right": 0, "bad": 0}
 

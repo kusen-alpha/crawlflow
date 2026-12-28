@@ -5,7 +5,7 @@ import time
 from typing import Any
 
 import pytest
-from helpers import link, wait_until
+from helpers import link, stage, wait_until
 
 from crawlflow import (
     ControlPlane,
@@ -16,7 +16,6 @@ from crawlflow import (
     Policy,
     RunStatus,
     StageStatus,
-    stage,
 )
 
 

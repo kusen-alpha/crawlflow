@@ -13,6 +13,7 @@ from crawlflow import (
     RunStatus,
     Stage,
     WaitRecord,
+    parallel,
 )
 from crawlflow.engine import _Services, _StageAttempt
 from crawlflow.errors import ProcessExecutionError, RunInterrupted
@@ -42,8 +43,8 @@ def _process_flow(name: str = "pf") -> Flow[Any]:
         entry=Stage(
             name="p",
             jobs=(Job(_process_body, name="j"),),
-            executor="process",
         ),
+        entry_executor="process",
     )
 
 
@@ -52,7 +53,7 @@ def _job_process_flow() -> Flow[Any]:
         name="jf",
         entry=Stage(
             name="p",
-            jobs=(Job(_process_body, name="j", executor="process"),),
+            jobs=(parallel(Job(_process_body, name="j"), executor="process"),),
         ),
     )
 
@@ -250,22 +251,32 @@ def test_process_job_result_not_ok_and_missing_stage(
     store = InMemoryStateStore()
     engine = _job_process_flow().build(store=store)
     try:
-        def failed(
-            request: Any, *, timeout: Any, status: Any = None
-        ) -> ProcessResult:
-            return ProcessResult(ok=False, error_message="child failure")
+        class _FakePool:
+            def __init__(self, result: ProcessResult) -> None:
+                self._result = result
 
-        monkeypatch.setattr(engine._executor, "run_process", failed)
+            def run(self, request: Any, *, timeout: Any, status: Any = None) -> ProcessResult:
+                return self._result
+
+            def shutdown(self, *, wait: bool = True) -> None:
+                return None
+
+        monkeypatch.setattr(
+            engine._executor,
+            "new_process_pool",
+            lambda max_workers: _FakePool(
+                ProcessResult(ok=False, error_message="child failure")
+            ),
+        )
         snap = engine.run(run_id="r1")
         assert snap.status is RunStatus.FAILED
         assert "ProcessExecutionError: child failure" in (snap.error or "")
 
-        def missing_stage(
-            request: Any, *, timeout: Any, status: Any = None
-        ) -> ProcessResult:
-            return ProcessResult(ok=True, stage=None)
-
-        monkeypatch.setattr(engine._executor, "run_process", missing_stage)
+        monkeypatch.setattr(
+            engine._executor,
+            "new_process_pool",
+            lambda max_workers: _FakePool(ProcessResult(ok=True, stage=None)),
+        )
         snap2 = engine.run(run_id="r2")
         assert snap2.status is RunStatus.FAILED
         assert "job failed" in (snap2.error or "")

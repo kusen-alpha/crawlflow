@@ -108,6 +108,32 @@ class SignalRecord:
     acked_at: float | None = None
 
 
+@dataclass(frozen=True)
+class EventPosition:
+    at: float
+    run_id: str
+    seq: int
+
+
+@dataclass(frozen=True)
+class RunQuery:
+    """Server-side run listing filters, ordering and keyset cursor."""
+
+    statuses: tuple[RunStatus, ...] = ()
+    flow_name: str | None = None
+    labels: tuple[tuple[str, str], ...] = ()
+    created_after: float | None = None
+    created_before: float | None = None
+    updated_after: float | None = None
+    updated_before: float | None = None
+    q: str | None = None
+    q_field: str = "all"
+    sort_by: str = "updated_at"
+    descending: bool = True
+    after: tuple[float | int, str] | None = None
+    limit: int = 50
+
+
 @dataclass
 class RunSnapshot:
     run_id: str
@@ -156,6 +182,32 @@ class RunEvent:
     at: float
     stage: str | None = None
     data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ResourceLease:
+    kind: str
+    id: str
+    owner: str
+    acquired_at: float
+    expires_at: float
+
+
+def validate_resource_call(
+    *,
+    kind: str,
+    id: str,
+    owner: str | None = None,
+    lease: float | None = None,
+) -> None:
+    if not isinstance(kind, str) or not kind:
+        raise ValueError("resource kind must be a non-empty string")
+    if not isinstance(id, str) or not id:
+        raise ValueError("resource id must be a non-empty string")
+    if owner is not None and (not isinstance(owner, str) or not owner):
+        raise ValueError("resource owner must be a non-empty string")
+    if lease is not None and lease <= 0:
+        raise ValueError("lease must be > 0")
 
 
 @dataclass
@@ -208,7 +260,22 @@ class StateStore(Protocol):
     def append_event(self, *, event: RunEvent) -> RunEvent: ...
 
     def events(
-        self, *, run_id: str, after_seq: int | None = None, limit: int | None = None
+        self,
+        *,
+        run_id: str,
+        after_seq: int | None = None,
+        limit: int | None = None,
+        before_seq: int | None = None,
+        tail: bool = False,
+    ) -> list[RunEvent]: ...
+
+    def all_events(
+        self,
+        *,
+        after: EventPosition | None = None,
+        run_id: str | None = None,
+        types: Sequence[EventType] | None = None,
+        limit: int = 50,
     ) -> list[RunEvent]: ...
 
     def runs(
@@ -218,6 +285,14 @@ class StateStore(Protocol):
         labels: Mapping[str, str] | None = None,
         limit: int = 50,
     ) -> list[RunSummary]: ...
+
+    def query_runs(self, *, query: RunQuery) -> list[RunSummary]: ...
+
+    def count_runs(self, *, query: RunQuery) -> int: ...
+
+    def run_counts(self, *, query: RunQuery) -> dict[str, dict[str, int]]: ...
+
+    def last_event_position(self) -> EventPosition | None: ...
 
     def enqueue_command(
         self,
@@ -235,6 +310,10 @@ class StateStore(Protocol):
 
     def has_open_command(self, *, run_id: str) -> bool: ...
 
+    def commands(self, *, run_id: str | None = None, limit: int = 100) -> list[Command]: ...
+
+    def delete_run(self, *, run_id: str, expected_version: int | None = None) -> None: ...
+
     def try_admit_run(
         self,
         *,
@@ -244,7 +323,16 @@ class StateStore(Protocol):
         now: float | None = None,
     ) -> bool: ...
 
-    def add_signal(self, *, run_id: str, name: str, payload: Any = None) -> SignalRecord: ...
+    def add_signal(
+        self,
+        *,
+        run_id: str,
+        name: str,
+        payload: Any = None,
+        signal_id: str | None = None,
+    ) -> tuple[SignalRecord, bool]: ...
+
+    def signal_record(self, *, signal_id: str) -> SignalRecord | None: ...
 
     def pending_signals(
         self, *, run_id: str, name: str | None = None
@@ -263,6 +351,22 @@ class StateStore(Protocol):
     def release_run(self, *, run_id: str, owner: str) -> None: ...
 
     def run_owner(self, *, run_id: str) -> str | None: ...
+
+    def claim_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool: ...
+
+    def renew_resource(
+        self, *, kind: str, id: str, owner: str, lease: float
+    ) -> bool: ...
+
+    def release_resource(self, *, kind: str, id: str, owner: str) -> None: ...
+
+    def resource_lease(self, *, kind: str, id: str) -> ResourceLease | None: ...
+
+    def resources(
+        self, *, kind: str | None = None, limit: int = 50
+    ) -> list[ResourceLease]: ...
 
 
 def job_to_dict(job: JobSnapshot) -> dict[str, Any]:

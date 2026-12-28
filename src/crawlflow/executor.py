@@ -37,6 +37,8 @@ class Executor:
             max_workers=max_workers, thread_name_prefix="crawlflow"
         )
         self.coordinator = coordinator if coordinator is not None else Coordinator()
+        self._max_tasks_per_child = max_tasks_per_child
+        self._cancel_grace = cancel_grace
         self._process_pool = ProcessPool(
             max_workers=process_workers,
             max_tasks_per_child=max_tasks_per_child,
@@ -48,6 +50,22 @@ class Executor:
     @property
     def max_workers(self) -> int:
         return self._max_workers
+
+    @property
+    def max_tasks_per_child(self) -> int | None:
+        return self._max_tasks_per_child
+
+    @property
+    def cancel_grace(self) -> float:
+        return self._cancel_grace
+
+    def new_process_pool(self, max_workers: int) -> ProcessPool:
+        """Create a group-owned process pool with this executor's settings."""
+        return ProcessPool(
+            max_workers=max_workers,
+            max_tasks_per_child=self._max_tasks_per_child,
+            cancel_grace=self._cancel_grace,
+        )
 
     def submit(self, fn: Callable[[], None]) -> Future[None]:
         return self._pool.submit(fn)

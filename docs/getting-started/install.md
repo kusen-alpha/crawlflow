@@ -27,15 +27,20 @@ python -c "import crawlflow; print(crawlflow.__version__)"   # 0.7.0
 ```
 
 ```python
-from crawlflow import Flow, InMemoryStateStore, stage
+from crawlflow import Flow, InMemoryStateStore, Stage, job
 
 
-@stage(name="hello")
-def hello(ctx):
-    ctx.state["message"] = "ok"
+class Hello(Stage[dict]):
+    name = "hello"
+
+    @job(name="hello")
+    def hello(self, ctx):
+        ctx.state["message"] = "ok"
+
+    jobs = (hello,)
 
 
-flow = Flow(name="smoke", entry=hello)
+flow = Flow(name="smoke", entry=Hello)
 snapshot = flow.build(store=InMemoryStateStore()).run(run_id="smoke-1")
 print(snapshot.status.value)   # succeeded
 ```

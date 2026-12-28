@@ -6,7 +6,8 @@ A context has two zones:
   and survive resumption, possibly in another process.
 * ``runtime`` - live objects such as HTTP sessions, browser tabs or file
   handles. They are never persisted, so a stage rebuilds them lazily with
-  :meth:`Context.acquire` after a resume.
+  :meth:`Context.acquire` (or :meth:`Context.resolve` for a serializable
+  :class:`ResourceRef` handle) after a resume.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar
 
 from .errors import CrawlflowError
+from .resources import SCOPE_NAMES, ResourceRef, ScopeName, coerce_ref
 
 S = TypeVar("S")
 _EVENT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -35,6 +37,22 @@ class RunServices(Protocol):
     ) -> Any: ...
 
     def on_cleanup(self, fn: Callable[[], Any]) -> None: ...
+
+    def acquire_scoped(
+        self,
+        scope: str,
+        key: str,
+        factory: Callable[[], Any],
+        dispose: Callable[[Any], Any] | None,
+    ) -> Any: ...
+
+    def resolve(
+        self,
+        ref: ResourceRef,
+        *,
+        scope: str = "run",
+        lease: float | None = None,
+    ) -> Any: ...
 
     def wait(
         self, name: str, timeout: float | None = None, *, job: str | None = None
@@ -75,20 +93,45 @@ class Context(Generic[S]):
         factory: Callable[[], Any],
         *,
         dispose: Callable[[Any], Any] | None = None,
+        scope: ScopeName = "run",
     ) -> Any:
-        """Return ``runtime[key]``, building it once with ``factory`` if absent.
+        """Return the scoped resource for ``key``, building it once if absent.
 
-        ``dispose`` is registered on the current execution scope and invoked
-        when that scope closes (Run terminal state for thread scopes, child
-        exit for process scopes).
+        ``scope="run"`` keeps it for the whole run (``runtime[key]``),
+        ``"task"`` disposes it when the current job attempt ends, and
+        ``"app"`` shares it across runs until ``App.close()``. ``dispose``
+        runs when that scope closes, in LIFO order.
         """
+        _validate_scope(scope)
         if self.services is None:
             raise CrawlflowError(
                 f"stage {self.stage!r} cannot acquire runtime resources without an engine"
             )
-        if dispose is None:
-            return self.services.acquire(key, factory)
-        return self.services.acquire(key, factory, dispose)
+        if scope == "run":
+            if dispose is None:
+                return self.services.acquire(key, factory)
+            return self.services.acquire(key, factory, dispose)
+        return self.services.acquire_scoped(scope, key, factory, dispose)
+
+    def resolve(
+        self,
+        ref: ResourceRef | Mapping[str, Any],
+        *,
+        scope: ScopeName = "run",
+        lease: float | None = None,
+    ) -> Any:
+        """Resolve a serializable :class:`ResourceRef` in the chosen scope.
+
+        The resolver rebuilds the live object, verifies its identity when a
+        verifier is registered, caches it in the scope, and optionally claims
+        a durable resource lease that is renewed while the scope is open.
+        """
+        _validate_scope(scope)
+        if self.services is None:
+            raise CrawlflowError(
+                f"stage {self.stage!r} cannot resolve resources without an engine"
+            )
+        return self.services.resolve(coerce_ref(ref), scope=scope, lease=lease)
 
     def on_cleanup(self, fn: Callable[[], Any]) -> None:
         """Register a cleanup callback for the current execution scope (LIFO)."""
@@ -131,3 +174,10 @@ class Context(Generic[S]):
         if self.services is None:
             return
         self.services.checkpoint()
+
+
+def _validate_scope(scope: str) -> None:
+    if scope not in SCOPE_NAMES:
+        raise ValueError(
+            f"unknown resource scope {scope!r}; expected one of {', '.join(SCOPE_NAMES)}"
+        )

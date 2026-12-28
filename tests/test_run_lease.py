@@ -4,7 +4,7 @@ import time
 from typing import Any
 
 import pytest
-from helpers import chain, make_snapshot, wait_until
+from helpers import chain, make_snapshot, stage, wait_until
 
 from crawlflow import (
     App,
@@ -17,7 +17,6 @@ from crawlflow import (
     RunStatus,
     SQLiteStateStore,
     StageStatus,
-    stage,
 )
 
 

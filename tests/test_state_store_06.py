@@ -197,11 +197,16 @@ def test_signal_mailbox(clocked_store: Any) -> None:
     store, clock = clocked_store
     _create(store, "r1")
     clock[0] = 101.0
-    first = store.add_signal(run_id="r1", name="approve", payload={"n": 1})
+    first, first_created = store.add_signal(
+        run_id="r1", name="approve", payload={"n": 1}
+    )
     clock[0] = 102.0
-    second = store.add_signal(run_id="r1", name="other", payload=None)
+    second, second_created = store.add_signal(run_id="r1", name="other", payload=None)
     clock[0] = 103.0
-    third = store.add_signal(run_id="r1", name="approve", payload={"n": 2})
+    third, third_created = store.add_signal(
+        run_id="r1", name="approve", payload={"n": 2}
+    )
+    assert first_created is True and second_created is True and third_created is True
     assert first.status == "pending"
     assert first.acked_at is None
     assert isinstance(first, SignalRecord)
@@ -244,7 +249,7 @@ def test_event_hooks_forwarding() -> None:
     assert plain.due_at >= 100.0
     claimed_plain = hooks.claim_command(worker_id="w")
     assert claimed_plain is not None
-    signal = hooks.add_signal(run_id="r1", name="n", payload=1)
+    signal, _created = hooks.add_signal(run_id="r1", name="n", payload=1)
     assert [item.id for item in hooks.pending_signals(run_id="r1", name="n")] == [
         signal.id
     ]
