@@ -736,7 +736,9 @@ class SQLiteStateStore:
             active_rows = connection.execute(
                 "SELECT labels FROM runs WHERE status = ?", (RunStatus.RUNNING.value,)
             ).fetchall()
-            active_labels = [json.loads(row[0]) if row[0] else {} for row in active_rows]
+            active_labels: list[dict[str, Any]] = [
+                json.loads(row[0]) if row[0] else {} for row in active_rows
+            ]
             if active_limit is not None and len(active_labels) >= active_limit:
                 return False
             target_labels = json.loads(target[1]) if target[1] else {}
