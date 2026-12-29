@@ -136,8 +136,9 @@ def test_stage_process_acquire_denied_with_and_without_partial(
         engine.close()
 
 
-def test_stage_process_run_interrupted_with_partial(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("partial", [None, {"kept": 1}])
+def test_stage_process_run_interrupted_with_and_without_partial(
+    monkeypatch: pytest.MonkeyPatch, partial: dict[str, Any] | None
 ) -> None:
     store = InMemoryStateStore()
     engine = _process_flow().build(store=store)
@@ -145,7 +146,7 @@ def test_stage_process_run_interrupted_with_partial(
         engine.create(run_id="r1")
         snapshot = store.snapshot(run_id="r1")
         assert snapshot is not None
-        snapshot.stages["p"].partial_state = {"kept": 1}
+        snapshot.stages["p"].partial_state = partial
         store.save_snapshot(snapshot=snapshot, expected_version=snapshot.version)
 
         def interrupted(
