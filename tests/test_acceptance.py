@@ -127,6 +127,13 @@ def test_simulation_flow_end_to_end() -> None:
             lambda: store.snapshot(run_id="acc").status is RunStatus.SUCCEEDED,
             timeout=15,
         )
+        assert wait_until(
+            lambda: any(
+                event.type is EventType.RUN_SUCCEEDED
+                for event in store.events(run_id="acc")
+            ),
+            timeout=15,
+        )
 
         events = store.events(run_id="acc")
         pivot = events[len(events) // 2].seq

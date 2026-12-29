@@ -742,6 +742,7 @@ def test_run_events_tail_before_and_last_position(clocked_store: Any) -> None:
     add("r1", 50.0)
     add("r1", 51.0)
     add("r1", 52.0)
+    add("r2", 51.5)
     add("r2", 52.0)
 
     def seqs(**kwargs: Any) -> list[int]:
@@ -759,4 +760,4 @@ def test_run_events_tail_before_and_last_position(clocked_store: Any) -> None:
     assert store.events(run_id="missing", before_seq=2) == []
 
     latest = store.last_event_position()
-    assert latest == EventPosition(at=52.0, run_id="r2", seq=1)
+    assert latest == EventPosition(at=52.0, run_id="r2", seq=2)

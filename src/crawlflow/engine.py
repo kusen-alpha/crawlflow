@@ -504,8 +504,10 @@ class Engine(Generic[S]):
                 and not self._run_flow_start(run_id, label, snapshot)
             ):
                 return self._load(run_id)
-            self._advance(run_id)
-            self._wait_stopped(run_id)
+            if self._advance(run_id):
+                run_state = self._states.get(run_id)
+                if run_state is not None:
+                    self._wait_stopped(run_id, run_state)
             return self._load(run_id)
 
     def _flow_started(self, snapshot: RunSnapshot) -> bool:
@@ -577,7 +579,8 @@ class Engine(Generic[S]):
             except Exception:
                 logger.exception("could not renew the run lease for %s", run_id)
 
-    def _advance(self, run_id: str) -> None:
+    def _advance(self, run_id: str) -> bool:
+        """Advance the run once; return whether in-flight work must be awaited."""
         while True:
             run_state = self._run_state(run_id)
             with run_state.lock:
@@ -591,7 +594,8 @@ class Engine(Generic[S]):
                 if snapshot.status in _STOPPED:
                     if not run_state.running:
                         self._settle(run_id, run_state)
-                    return
+                        return False
+                    return True
                 now = self._clock()
                 if any(
                     record.status is StageStatus.FAILED
@@ -599,7 +603,8 @@ class Engine(Generic[S]):
                 ):
                     if not run_state.running:
                         self._finalize(run_id, snapshot, run_state)
-                    return
+                        return False
+                    return True
                 ready = self._flow.plan.ready(snapshot, run_state.running)
                 if ready:
                     for pending, _group in ready:
@@ -629,7 +634,7 @@ class Engine(Generic[S]):
                                     data={},
                                 )
                             self._settle(run_id, run_state)
-                            return
+                            return False
                     for pending, group in ready:
                         token = object()
                         run_state.running[pending] = token
@@ -648,11 +653,11 @@ class Engine(Generic[S]):
                                     process_pool=pool.process_pool,
                                 )
                             )
-                    return
+                    return True
                 if run_state.running:
-                    return
+                    return True
                 self._finalize(run_id, snapshot, run_state)
-                return
+                return False
 
     def _stage_group_pool(
         self, run_state: _RunState, group: StageGroup
@@ -795,13 +800,14 @@ class Engine(Generic[S]):
         for pool in pools:
             pool.shutdown()
 
-    def _wait_stopped(self, run_id: str) -> None:
+    def _wait_stopped(self, run_id: str, run_state: _RunState) -> None:
         def poll() -> bool:
+            if self._states.get(run_id) is not run_state:
+                return True
             status = self._store.run_status(run_id=run_id)
             if status is None or status not in _STOPPED:
                 return False
-            run_state = self._states.get(run_id)
-            return run_state is None or not run_state.running
+            return not run_state.running
 
         self._executor.wait_stopped(run_id, poll)
 
